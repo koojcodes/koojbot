@@ -42,3 +42,11 @@ logs/
 
 # Keys/secrets
 keys/
+*.pem
+*.p8
+*.key
+id_rsa
+id_ed25519
+velocity/secrets/
+**/*api_secret*
+**/*private_key*

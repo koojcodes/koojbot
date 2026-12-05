@@ -87,11 +87,12 @@ class PaperOnlyTests(unittest.TestCase):
         """Feed classes must not have order placement methods."""
         from velocity.feeds.kalshi import KalshiMarketFeed
         from velocity.feeds.polymarket import PolymarketMarketFeed
+        from velocity.feeds.polymarket_us import PolymarketUSMarketFeed
         from velocity.feeds.sports import SportsFeed
 
         order_methods = {"place_order", "submit_order", "create_order", "send_order"}
 
-        for feed_cls in [KalshiMarketFeed, PolymarketMarketFeed, SportsFeed]:
+        for feed_cls in [KalshiMarketFeed, PolymarketMarketFeed, PolymarketUSMarketFeed, SportsFeed]:
             methods = set(dir(feed_cls))
             forbidden = methods & order_methods
             self.assertEqual(

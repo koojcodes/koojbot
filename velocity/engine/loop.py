@@ -156,6 +156,7 @@ class VelocityEngine:
         config: Optional[VelocityConfig] = None,
         state_dir: Optional[Path] = None,
         profile: Optional[ProfileSpec] = None,
+        allow_live: bool = False,
     ) -> None:
         if profile is not None and config is None:
             config = velocity_config_for(profile)
@@ -166,6 +167,7 @@ class VelocityEngine:
             raise ValueError("velocity engine is paper-only")
 
         self.profile = profile
+        self._allow_live = bool(allow_live)
         self._state_dir = state_dir
         self._state: Optional[PaperState] = None
         self._sizer: Optional[AdaptiveSizer] = None
@@ -175,8 +177,12 @@ class VelocityEngine:
         self._event_state: Dict[str, Dict[str, object]] = {}
         self._fresh_names: List[str] = []
         self._cycle_note = ""
+        self._live = None
+        self._live_client = None
+        self._live_ids = set()
 
         self._polymarket_feed = None
+        self._polymarket_us_feed = None
         self._kalshi_feed = None
         self._sports_feed = None
 
@@ -281,6 +287,7 @@ class VelocityEngine:
                 entry_depth_source=t.entry_depth_source,
             )
             for mid, t in self._open_trades.items()
+            if mid not in self._live_ids
         }
 
         save_state(self._state, self._state_dir)
@@ -294,6 +301,12 @@ class VelocityEngine:
             self._polymarket_feed = PolymarketMarketFeed()
         except (ImportError, FeedNotWired) as e:
             errors.append(f"Polymarket feed unavailable: {e}")
+
+        try:
+            from velocity.feeds.polymarket_us import PolymarketUSMarketFeed
+            self._polymarket_us_feed = PolymarketUSMarketFeed()
+        except (ImportError, FeedNotWired) as e:
+            errors.append("Polymarket US feed unavailable: %s" % e)
 
         try:
             from velocity.feeds.kalshi import KalshiMarketFeed
@@ -313,6 +326,8 @@ class VelocityEngine:
         """Close all feed clients."""
         if self._polymarket_feed:
             await self._polymarket_feed.close()
+        if self._polymarket_us_feed:
+            await self._polymarket_us_feed.close()
         if self._kalshi_feed:
             await self._kalshi_feed.close()
         if self._sports_feed:
@@ -329,6 +344,13 @@ class VelocityEngine:
                 candidates.extend(poly_candidates)
             except Exception as e:
                 errors.append(f"Polymarket fetch error: {e}")
+
+        if self._polymarket_us_feed:
+            try:
+                us_candidates = await self._polymarket_us_feed.snapshots(now)
+                candidates.extend(us_candidates)
+            except Exception as e:
+                errors.append("Polymarket US fetch error: %s" % e)
 
         if self._kalshi_feed:
             try:
@@ -410,6 +432,9 @@ class VelocityEngine:
         candidate_map = {c.market_id: c for c in candidates}
 
         for market_id, trade in list(self._open_trades.items()):
+            broker = self._broker_for(market_id)
+            if broker is None:
+                continue
             candidate = candidate_map.get(market_id)
             if candidate is None:
                 hold_for = trade.window_seconds
@@ -422,11 +447,11 @@ class VelocityEngine:
                     continue
                 quote = _quote_for_missing_market(trade, last_price)
                 if trade.side == "short":
-                    result = self._broker.cover(
+                    result = broker.cover(
                         market_id, quote.book, ts=now, venue=trade.venue
                     )
                 else:
-                    result = self._broker.sell(
+                    result = broker.sell(
                         market_id, quote.book, ts=now, venue=trade.venue
                     )
                 if result.accepted and result.fill is not None:
@@ -438,7 +463,7 @@ class VelocityEngine:
             trade.price_history.append(PricePoint(ts=now_ts, price=mark))
 
             try:
-                unrealized = self._broker.unrealized(market_id, candidate.book)
+                unrealized = broker.unrealized(market_id, candidate.book)
             except (KeyError, ValueError):
                 continue
 
@@ -471,11 +496,11 @@ class VelocityEngine:
                 continue
 
             if trade.side == "short":
-                result = self._broker.cover(
+                result = broker.cover(
                     market_id, candidate.book, ts=now, venue=trade.venue
                 )
             else:
-                result = self._broker.sell(
+                result = broker.sell(
                     market_id, candidate.book, ts=now, venue=trade.venue
                 )
             if not result.accepted or result.fill is None:
@@ -500,6 +525,13 @@ class VelocityEngine:
         book walk or the liquidity penalty, and both fees are in that cash.
         """
         if self._state is None or self._sizer is None:
+            return
+        if trade.market_id in self._live_ids:
+            broker = self._live
+            still_open = broker is not None and trade.market_id in broker.positions
+            if not still_open:
+                self._live_ids.discard(trade.market_id)
+                self._open_trades.pop(trade.market_id, None)
             return
         net_pnl = fill.realized_pnl or 0.0
         fraction = (fill.shares / trade.shares) if trade.shares else 1.0
@@ -625,6 +657,80 @@ class VelocityEngine:
 
         return None
 
+    def _velocity_root(self) -> Path:
+        from velocity.persistence.store import DEFAULT_STATE_DIR
+        from velocity.profiles import PROFILE_NAMES
+
+        if self._state_dir is None:
+            return DEFAULT_STATE_DIR
+        if self._state_dir.name in PROFILE_NAMES:
+            return self._state_dir.parent
+        return self._state_dir
+
+    def _routing_live(self) -> bool:
+        """True only when this process was started with ``run --live`` and the mode file says live.
+
+        ``run --paper`` leaves ``allow_live`` false and does not read the mode file.
+        """
+        if not self._allow_live or self.profile is None:
+            return False
+        from velocity.live.mode import is_live
+
+        return is_live(self._velocity_root(), self.profile.name)
+
+    def _enforce_halt(self) -> str:
+        from velocity.live.mode import enforce_halt
+
+        name = self.profile.name if self.profile is not None else ""
+        return enforce_halt(self._velocity_root(), name)
+
+    def _ensure_live_broker(self):
+        if self._live is not None:
+            return self._live
+        from velocity.live.broker import LiveBroker
+        from velocity.live.client import build_client
+
+        client = self._live_client
+        if client is None:
+            client = build_client(allow_network=True)
+        name = self.profile.name if self.profile is not None else ""
+        self._live = LiveBroker(profile=name, root=self._velocity_root(), client=client)
+        return self._live
+
+    def _active_open_broker(self):
+        if self._routing_live():
+            return self._ensure_live_broker()
+        return self._broker
+
+    def _broker_for(self, market_id: str):
+        if market_id in self._live_ids:
+            if not self._routing_live():
+                return None
+            return self._ensure_live_broker()
+        return self._broker
+
+    def _hydrate_live_positions(self) -> None:
+        if not self._routing_live():
+            return
+        broker = self._ensure_live_broker()
+        for market_id, pos in broker.positions.items():
+            self._live_ids.add(market_id)
+            if market_id in self._open_trades:
+                continue
+            self._open_trades[market_id] = OpenTrade(
+                market_id=market_id,
+                venue="polymarket_us",
+                title=broker.titles.get(market_id, market_id),
+                side=pos.side,
+                shares=pos.shares,
+                cost=pos.cost,
+                entry_price=pos.avg_price,
+                opened_at=pos.opened_at,
+                window_seconds=self._restored_hold(),
+                signal_ts=pos.opened_at.timestamp(),
+                price_history=[],
+            )
+
     async def step(
         self,
         now: Optional[datetime] = None,
@@ -639,6 +745,10 @@ class VelocityEngine:
 
         self._init_state()
         self._cycle_note = ""
+        halt_note = ""
+        if self._allow_live:
+            halt_note = self._enforce_halt()
+            self._hydrate_live_positions()
         errors: List[str] = []
 
         if observation is None:
@@ -669,6 +779,11 @@ class VelocityEngine:
 
         self._save_state()
         self._cycle_count += 1
+        if halt_note:
+            if self._cycle_note:
+                self._cycle_note = "%s; %s" % (halt_note, self._cycle_note)
+            else:
+                self._cycle_note = halt_note
 
         return CycleResult(
             timestamp=now,
@@ -723,6 +838,8 @@ class VelocityEngine:
                     status += " | %s" % result.note
                 if self._sizer:
                     status += f" | Bankroll: ${self._sizer.bankroll:.2f}"
+                if self._routing_live():
+                    status += " | LIVE"
 
                 print(status)
 
@@ -1007,7 +1124,7 @@ class VelocityEngine:
 
     def _order_budget(self, size_up: float) -> Optional[float]:
         spec = self.profile
-        broker = self._broker
+        broker = self._active_open_broker()
         sizer = self._sizer
         if spec is None or broker is None or sizer is None:
             return None
@@ -1036,13 +1153,16 @@ class VelocityEngine:
         if spec is None or self._broker is None:
             return None
         candidate = ranked.candidate
+        if self._routing_live() and candidate.venue != "polymarket_us":
+            self._cycle_note = "live orders are polymarket us only"
+            return None
         if candidate.book.best_ask is None or candidate.book.best_ask <= 0.0:
             self._cycle_note = "no ask"
             return None
         budget = self._order_budget(spec.size_up_factor if spec.sniper else 1.0)
         if budget is None:
             return None
-        result = self._broker.buy(
+        result = self._active_open_broker().buy(
             candidate.market_id,
             budget,
             candidate.book,
@@ -1088,14 +1208,18 @@ class VelocityEngine:
             return None
         setup, item = best
         candidate = item.candidate
+        if self._routing_live() and candidate.venue != "polymarket_us":
+            self._cycle_note = "live orders are polymarket us only"
+            return None
         budget = self._order_budget(1.0)
         if budget is None:
             return None
+        broker = self._active_open_broker()
         if setup.side == "short":
             if candidate.book.best_bid is None or candidate.book.best_bid <= 0.0:
                 self._cycle_note = "no bid"
                 return None
-            result = self._broker.open_short(
+            result = broker.open_short(
                 candidate.market_id,
                 budget,
                 candidate.book,
@@ -1106,7 +1230,7 @@ class VelocityEngine:
             if candidate.book.best_ask is None or candidate.book.best_ask <= 0.0:
                 self._cycle_note = "no ask"
                 return None
-            result = self._broker.buy(
+            result = broker.buy(
                 candidate.market_id,
                 budget,
                 candidate.book,
@@ -1137,6 +1261,8 @@ class VelocityEngine:
     ) -> None:
         if self._state is None:
             return
+        if str(fill.fill_id).startswith("live_"):
+            self._live_ids.add(candidate.market_id)
         if side == "short":
             cost = fill.notional - fill.fees
             first_price = candidate.book.best_ask or fill.price

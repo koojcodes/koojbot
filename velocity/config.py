@@ -16,7 +16,8 @@ def reject_live(paper_only: bool) -> None:
     """Refuse any attempt to turn this package into a live trader."""
     if paper_only is not True:
         raise ValueError(
-            "velocity is paper-only. Live order placement is not implemented."
+            "velocity config stays paper-only. Per-profile live mode is a "
+            "separate switch and defaults off."
         )
 
 
@@ -77,7 +78,7 @@ class ScannerConfig:
         "politics",
         "political",
     )
-    allowed_venues: Tuple[str, ...] = ("kalshi", "polymarket")
+    allowed_venues: Tuple[str, ...] = ("kalshi", "polymarket", "polymarket_us")
     liquidity_weight: float = 0.5
     velocity_weight: float = 0.5
     max_candidates: int = 10

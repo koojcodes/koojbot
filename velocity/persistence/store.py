@@ -41,6 +41,8 @@ class TradeRecord:
     exit_reason: str
     decision_latency_ms: Optional[float] = None
     # Missing keys on an older state file stay at 0. Prices are the fill.
+    # ``depth_source`` is empty unless the fill was priced off a real book
+    # or the liquidity penalty. The live gate ignores an empty value.
     mid_at_entry: float = 0.0
     fill_entry_price: float = 0.0
     entry_slippage_cost: float = 0.0
