@@ -158,7 +158,11 @@ def tracked_orders(root: Path, profiles: Sequence[str]) -> Tuple[CancelJob, ...]
 
 
 class LiveBroker:
-    """Same buy/sell/short/cover surface as the paper broker, aimed at Polymarket US."""
+    """Same buy/sell/short/cover surface as the paper broker, aimed at Polymarket US.
+
+    ``venue`` is accepted so the engine can pass the book it priced. The
+    commission on a live fill comes from the exchange, not the paper fee table.
+    """
 
     def __init__(
         self,
@@ -209,6 +213,7 @@ class LiveBroker:
         budget: float,
         book: TopOfBook,
         ts: Optional[datetime] = None,
+        venue: Optional[str] = None,
     ) -> FillResult:
         when = _stamp(ts)
         blocked = self._guard(when)
@@ -241,6 +246,7 @@ class LiveBroker:
         budget: float,
         book: TopOfBook,
         ts: Optional[datetime] = None,
+        venue: Optional[str] = None,
     ) -> FillResult:
         when = _stamp(ts)
         blocked = self._guard(when)
@@ -277,6 +283,7 @@ class LiveBroker:
         book: TopOfBook,
         shares: Optional[float] = None,
         ts: Optional[datetime] = None,
+        venue: Optional[str] = None,
     ) -> FillResult:
         when = _stamp(ts)
         blocked = self._guard(when)
@@ -353,6 +360,7 @@ class LiveBroker:
         book: TopOfBook,
         shares: Optional[float] = None,
         ts: Optional[datetime] = None,
+        venue: Optional[str] = None,
     ) -> FillResult:
         when = _stamp(ts)
         blocked = self._guard(when)

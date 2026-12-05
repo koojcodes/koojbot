@@ -244,7 +244,18 @@ def _show_history(args: argparse.Namespace) -> int:
             "  %s %.2f @ %.4f -> %.4f"
             % (trade.side.upper(), trade.shares, trade.entry_price, trade.exit_price)
         )
-        print("  P&L: %s$%.2f (%s)" % (pnl_sign, trade.net_pnl, trade.exit_reason))
+        slip = trade.entry_slippage_cost + trade.exit_slippage_cost
+        print(
+            "  P&L: %s$%.2f  fees $%.2f  slippage $%.2f (%s, %s)"
+            % (
+                pnl_sign,
+                trade.net_pnl,
+                trade.fees,
+                slip,
+                trade.depth_source or "legacy",
+                trade.exit_reason,
+            )
+        )
         if trade.decision_latency_ms:
             print("  Latency: %.0fms" % trade.decision_latency_ms)
         print()

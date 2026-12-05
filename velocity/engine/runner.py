@@ -71,7 +71,26 @@ async def run_cycle(
     results: List[CycleResult] = []
     for engine in engines:
         results.append(await engine.step(now, observation=observation))
+    _publish_cycle(engines, observation, results)
     return results
+
+
+def _publish_cycle(engines, observation, results) -> None:
+    """Upload the scoreboard after the wallets have already decided.
+
+    A blob failure, a missing token, or an import error stops here. It does
+    not change the cycle that just ran.
+    """
+    try:
+        from velocity.publish import publish_cycle
+
+        publish_cycle(engines, observation, results)
+    except Exception as exc:
+        import logging
+
+        logging.getLogger("velocity.publish").warning(
+            "scoreboard publish failed (%s)", type(exc).__name__
+        )
 
 
 def format_cycle(engines: Sequence[VelocityEngine], results: Sequence[CycleResult]) -> str:
