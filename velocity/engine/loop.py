@@ -149,6 +149,7 @@ class VelocityEngine:
         config: Optional[VelocityConfig] = None,
         state_dir: Optional[Path] = None,
         profile: Optional[ProfileSpec] = None,
+        allow_live: bool = False,
     ) -> None:
         if profile is not None and config is None:
             config = velocity_config_for(profile)
@@ -159,6 +160,7 @@ class VelocityEngine:
             raise ValueError("velocity engine is paper-only")
 
         self.profile = profile
+        self._allow_live = bool(allow_live)
         self._state_dir = state_dir
         self._state: Optional[PaperState] = None
         self._sizer: Optional[AdaptiveSizer] = None
@@ -173,6 +175,7 @@ class VelocityEngine:
         self._live_ids = set()
 
         self._polymarket_feed = None
+        self._polymarket_us_feed = None
         self._kalshi_feed = None
         self._sports_feed = None
 
@@ -283,6 +286,12 @@ class VelocityEngine:
             errors.append(f"Polymarket feed unavailable: {e}")
 
         try:
+            from velocity.feeds.polymarket_us import PolymarketUSMarketFeed
+            self._polymarket_us_feed = PolymarketUSMarketFeed()
+        except (ImportError, FeedNotWired) as e:
+            errors.append("Polymarket US feed unavailable: %s" % e)
+
+        try:
             from velocity.feeds.kalshi import KalshiMarketFeed
             self._kalshi_feed = KalshiMarketFeed()
         except (ImportError, FeedNotWired) as e:
@@ -300,6 +309,8 @@ class VelocityEngine:
         """Close all feed clients."""
         if self._polymarket_feed:
             await self._polymarket_feed.close()
+        if self._polymarket_us_feed:
+            await self._polymarket_us_feed.close()
         if self._kalshi_feed:
             await self._kalshi_feed.close()
         if self._sports_feed:
@@ -316,6 +327,13 @@ class VelocityEngine:
                 candidates.extend(poly_candidates)
             except Exception as e:
                 errors.append(f"Polymarket fetch error: {e}")
+
+        if self._polymarket_us_feed:
+            try:
+                us_candidates = await self._polymarket_us_feed.snapshots(now)
+                candidates.extend(us_candidates)
+            except Exception as e:
+                errors.append("Polymarket US fetch error: %s" % e)
 
         if self._kalshi_feed:
             try:
@@ -572,7 +590,11 @@ class VelocityEngine:
         return self._state_dir
 
     def _routing_live(self) -> bool:
-        if self.profile is None:
+        """True only when this process was started with ``run --live`` and the mode file says live.
+
+        ``run --paper`` leaves ``allow_live`` false and does not read the mode file.
+        """
+        if not self._allow_live or self.profile is None:
             return False
         from velocity.live.mode import is_live
 
@@ -645,8 +667,10 @@ class VelocityEngine:
 
         self._init_state()
         self._cycle_note = ""
-        halt_note = self._enforce_halt()
-        self._hydrate_live_positions()
+        halt_note = ""
+        if self._allow_live:
+            halt_note = self._enforce_halt()
+            self._hydrate_live_positions()
         errors: List[str] = []
 
         if observation is None:
@@ -1001,7 +1025,7 @@ class VelocityEngine:
         if spec is None or self._broker is None:
             return None
         candidate = ranked.candidate
-        if self._routing_live() and candidate.venue not in ("polymarket", "polymarket_us"):
+        if self._routing_live() and candidate.venue != "polymarket_us":
             self._cycle_note = "live orders are polymarket us only"
             return None
         if candidate.book.best_ask is None or candidate.book.best_ask <= 0.0:
@@ -1050,7 +1074,7 @@ class VelocityEngine:
             return None
         setup, item = best
         candidate = item.candidate
-        if self._routing_live() and candidate.venue not in ("polymarket", "polymarket_us"):
+        if self._routing_live() and candidate.venue != "polymarket_us":
             self._cycle_note = "live orders are polymarket us only"
             return None
         budget = self._order_budget(1.0)

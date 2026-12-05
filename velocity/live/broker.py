@@ -182,6 +182,7 @@ class LiveBroker:
         self._day_realized = 0.0
         self._broken = False
         self._last_reason = "exchange_error"
+        self._flattening = False
         self._load()
 
     @property
@@ -305,6 +306,47 @@ class LiveBroker:
         self._check_loss_after_close(when)
         return result
 
+    def close_capped(
+        self,
+        market_id: str,
+        book: TopOfBook,
+        ts: Optional[datetime] = None,
+    ) -> FillResult:
+        """Close one position up to the live dollar caps.
+
+        Used by ``live kill --flatten``. It does not require the profile to
+        still be marked live, and it does not open the other side. A long
+        sell is clipped to ``max_per_bet``. A short cover is also clipped to
+        25% of live cash. The unfilled remainder stays on the book.
+        """
+        when = _stamp(ts)
+        if self._broken:
+            return self._reject("live_state_unreadable")
+        self._roll_day(when)
+        if self._profile_loss() >= self.limits.max_daily_loss_profile - 1e-9:
+            return self._reject("max_daily_loss")
+        total = portfolio_day_loss(
+            self.root,
+            self._day,
+            overlay_profile=self.profile,
+            overlay_state=self._snapshot(),
+        )
+        if total >= self.limits.max_daily_loss_total - 1e-9:
+            return self._reject("max_daily_loss_total")
+        position = self._positions.get(market_id)
+        if position is None or position.shares <= 0.0:
+            return self._reject("no_position")
+        qty, reason = self._flatten_qty(position, book)
+        if qty <= 0.0:
+            return self._reject(reason or "max_per_bet")
+        self._flattening = True
+        try:
+            if position.side == "short":
+                return self.cover(market_id, book, shares=qty, ts=when)
+            return self.sell(market_id, book, shares=qty, ts=when)
+        finally:
+            self._flattening = False
+
     def cover(
         self,
         market_id: str,
@@ -353,10 +395,39 @@ class LiveBroker:
         proceeds = position.shares * book.best_bid
         return proceeds - position.cost
 
+    def _flatten_qty(self, position: Position, book: TopOfBook) -> Tuple[float, str]:
+        if position.side == "short":
+            price = book.best_ask
+            size = book.ask_size
+            empty = "no_ask"
+        else:
+            price = book.best_bid
+            size = book.bid_size
+            empty = "no_bid"
+        if price is None or price <= 0.0 or size <= 0.0:
+            return 0.0, empty
+        room = self.limits.max_per_bet / price
+        reason = "max_per_bet"
+        if position.side == "short":
+            pct_room = (self._cash * self.limits.max_position_pct) / price
+            if pct_room < room:
+                room = pct_room
+                reason = "exceeds_position_cap"
+        qty = min(position.shares, size, room)
+        if qty * price > self.limits.max_per_bet + 1e-9:
+            qty = self.limits.max_per_bet / price
+        if qty <= 1e-9:
+            return 0.0, reason
+        if qty + 1e-9 >= position.shares:
+            return position.shares, ""
+        return qty, reason
+
     def _guard(self, when: datetime) -> Optional[FillResult]:
         if self._broken:
             return self._reject("live_state_unreadable")
         self._roll_day(when)
+        if self._flattening:
+            return None
         if halt_present(self.root):
             if is_live(self.root, self.profile):
                 self._revert("halt_file")

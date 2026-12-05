@@ -120,6 +120,10 @@ class RankTests(unittest.TestCase):
         result = rank_markets([candidate(venue="Polymarket")])
         self.assertEqual(len(result.selected), 1)
 
+    def test_polymarket_us_venue_is_allowed(self) -> None:
+        result = rank_markets([candidate(venue="polymarket_us")])
+        self.assertEqual(len(result.selected), 1)
+
     def test_sweet_spot_sorts_the_shortlist(self) -> None:
         balanced = candidate(market_id="balanced", volume_dollars=5_000.0)
         heavy = candidate(

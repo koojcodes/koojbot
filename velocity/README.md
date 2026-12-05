@@ -61,7 +61,7 @@ Expectancy is the mean net P&L of the window. Half-Kelly is `0.5 * (W - (1 - W) 
 
 ### Scanner
 
-A candidate is dropped, in this order, when the venue is not Kalshi or Polymarket, the category is election or politics, resolution is more than 24 hours away (or unknown and the game is not live), the quote is older than 90 seconds, depth is under $250 or volume is under $1,000, absolute velocity is under 0.005 per minute, hit probability is outside `(0, 1]`, or expected return is not positive.
+A candidate is dropped, in this order, when the venue is not Kalshi, Polymarket, or Polymarket US, the category is election or politics, resolution is more than 24 hours away (or unknown and the game is not live), the quote is older than 90 seconds, depth is under $250 or volume is under $1,000, absolute velocity is under 0.005 per minute, hit probability is outside `(0, 1]`, or expected return is not positive.
 
 What remains is ranked by depth, volume, and velocity. The top 10 go to the sweet-spot score. That score is the product of two Gaussians, one on hit probability and one on expected swing return. The default peak is a 62% hit and a 12% return, where the score is 1. A heavy favorite with almost no payoff, and a longshot with a huge payoff, both score worse. The shortlist is then sorted by that score.
 
@@ -219,7 +219,7 @@ The book is long-only. It buys the outcome whose recent public prints are rising
 - Kalshi's `close_time` is a settlement buffer that can sit days after the game. The feed uses the game date in the ticker instead, and only keeps games whose ticker date is today. The scanner still drops anything more than 24 hours from that estimated end.
 - `every15`, `sniper`, `halfwallet`, and `fade` hold one position. `five30` holds up to five. A market that leaves the feed is closed at the last print when its hold ends, so a vanished quote does not block the next entry.
 - `fade` shorts are paper inventory inside this process. They are not orders on a venue.
-- Live orders are off until `python -m velocity live enable <profile>`. The path is Polymarket US only. `py-clob-client`, `eth_account`, `web3`, and `kalshi_python` are not imported.
+- Live orders are off until `live enable` and a later `run --live`. `run --paper` stays paper even if a mode file says live. The path is Polymarket US only. `py-clob-client`, `eth_account`, `web3`, and `kalshi_python` are not imported. Paper still reads international Polymarket and Kalshi books; those fills do not qualify the gate.
 
 ## Tests
 
@@ -235,7 +235,7 @@ Tests use recorded fixtures and do not open sockets. `httpx` is imported by the 
 ## Safety
 
 - **Paper by default**: `paper_only=True` stays locked on the config, the sizer, and the paper broker.
-- **Live is a separate switch**: `python -m velocity live enable <profile>` after the paper gate. It does not send an order by itself. See `docs/LIVE_TRADING.md`.
+- **Live is a separate switch**: `python -m velocity live enable <profile>` after the paper gate. It does not send an order. `run --paper` ignores live mode. Real orders start with `run --live --profile <profile>`. See `docs/LIVE_TRADING.md`.
 - **No order SDKs**: py-clob-client, eth_account, and kalshi_python are not imported.
 - **Keys stay out of the repo**: Polymarket US credentials load from the Keychain or the environment only when a profile goes live.
 - **Read-only feeds**: Public market data for the scanner is separate from order placement.

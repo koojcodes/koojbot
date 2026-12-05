@@ -71,7 +71,15 @@ Check it any time:
 python -m velocity live status
 ```
 
-The next `python -m velocity run --paper --profile <profile>` can send real orders for that profile only. `--paper` is the existing loop flag. Live versus paper is the mode file, not that flag. Other profiles stay paper. A candidate whose venue is not Polymarket is skipped while the profile is live; it is not secretly paper-filled and it is not sent to Kalshi.
+`python -m velocity run --paper` (and `run --once`) never reads `live_mode.json` and never constructs the live broker. The bracket on the Mac runs `run --paper --profile all`. A restart after `live enable` stays paper.
+
+Real orders start only with an explicit second command:
+
+```bash
+python -m velocity run --live --profile halfwallet
+```
+
+That process routes a profile to the live broker only when its mode file says live. If the named profile is not live, the command exits and sends nothing. `run --live --profile all` keeps every profile that is still paper on the paper broker in that same process, and exits if none of them are live. International Polymarket and Kalshi candidates are not sent. Only a candidate whose venue is `polymarket_us` can become a live order.
 
 Market ids on the public scanner are not guaranteed to be Polymarket US slugs. The order's `marketSlug` is the candidate's market id. If that id is not a US market, the exchange rejects the order. Fix the id before relying on a fill. This path never falls back to the international CLOB.
 
@@ -81,13 +89,13 @@ A profile can be switched only when its **paper** history clears every line. The
 
 | Check | Default | What it uses |
 | --- | --- | --- |
-| Closed trades | 30 | Trades whose record has a non-empty `depth_source` |
+| Closed trades | 30 | Trades with a non-empty `depth_source` and `venue` equal to `polymarket_us` |
 | Distinct days | 3 | UTC dates on those trades' `exit_ts` |
 | Net profitable | sum of `net_pnl` > 0 | Same trades |
 | Expectancy | mean of `net_pnl` > 0 | Same trades |
 | Drawdown | under 20% | Peak-to-trough of a curve that starts at $50 and adds those nets, in exit order |
 
-`depth_source` is the marker the realistic-fill work writes when a fill was priced off a real book. Trades from before that change do not have the field. They are ignored for the count, the days, the sum, the mean, and the drawdown. A long winning history without it cannot qualify a bot. A history of 40 old winners plus 2 realistic fills is `2/30 trades`, not 42.
+`depth_source` is the marker the realistic-fill work writes when a fill was priced off a real book. `venue` is the book that price came from. A trade needs both. Trades from before realistic fills have no `depth_source`. Trades priced on the international Polymarket CLOB or on Kalshi have a different `venue`. Either kind is ignored for the count, the days, the sum, the mean, and the drawdown. A long winning history on those books cannot qualify a bot. A history of 40 international winners plus 2 realistic Polymarket US fills is `2/30 trades`, not 42.
 
 `net_pnl` is the number that is judged. It is expected to already include fees and slippage. If `fees`, `entry_slippage_cost`, or `exit_slippage_cost` is missing, it is treated as 0 and is **not** subtracted again when `net_pnl` is present. If `net_pnl` itself is missing, the gate uses `gross_pnl - fees - entry_slippage_cost - exit_slippage_cost` with those same zeros.
 
@@ -105,7 +113,7 @@ Adaptive sizing is still capped at 25% of the live cash. The live broker applies
 | Daily loss, all profiles | $50 | The profile that hits it reverts. Winners do not offset losers. |
 | Open exposure, all profiles | $100 cost basis | The order that would go through $100 is not sent, and that profile reverts. |
 
-Reverting also tries to cancel that profile's resting orders. It does not submit a new order to flatten a position that already filled. Those contracts stay at the venue until you close them in the Polymarket US app, or until the profile is live again and an exit sends a sell.
+Reverting also tries to cancel that profile's resting orders. It does not flatten a filled position unless you pass `--flatten`. Without that flag, filled contracts stay at the venue until you close them in the Polymarket US app, run `live kill --flatten`, or the profile is live again and an exit sends a sell.
 
 A normal adaptive stake under $12.50 on a $50 live wallet is inside the caps. `halfwallet`'s 50% paper bet is cut to 25% of live cash by the engine before the broker sees it. A direct request above $12.50 is a breach, not a silent resize.
 
@@ -113,12 +121,15 @@ A normal adaptive stake under $12.50 on a $50 live wallet is inside the caps. `h
 
 ```bash
 python -m velocity live kill halfwallet
+python -m velocity live kill halfwallet --flatten
 python -m velocity live kill --all
 ```
 
-Both put the named profile, or every profile, back to paper immediately. `--all` also writes `~/.velocity/HALT`.
+Both put the named profile, or every profile, back to paper immediately. `--all` also writes `~/.velocity/HALT` after any flatten, so the close is not blocked by that file.
 
-Cancels are best effort, three tries, with a short pause between tries. The command prints the ids it cancelled and the ids it could not cancel. Exit code 0 means every targeted order was cancelled (or there was nothing to cancel). Exit code 1 means at least one cancel failed or the open-order list could not be read. The mode is paper either way.
+Cancels are best effort, three tries, with a short pause between tries. The command prints the ids it cancelled and the ids it could not cancel. Exit code 0 means every targeted cancel succeeded (or there was nothing to cancel) and, when `--flatten` was set, every filled position was either closed or left open only because a cap stopped the slice. Exit code 1 means a cancel failed, the open-order list could not be read, or a flatten could not be sent (no public book, or the exchange rejected it). The mode is paper either way.
+
+`--flatten` closes filled positions with the same caps as a live order. Each close is clipped to $12.50. A short cover is also clipped to 25% of that profile's live cash. One slice is sent per position. The command prints `flattened:` for what closed and `still open:` for what remains, with the reason (`max_per_bet`, `exceeds_position_cap`, `max_daily_loss`, `max_daily_loss_total`, `no book`, or the exchange reason). A remainder left by a cap is expected. A missing book does not invent a price. The public BBO used for the close comes from `https://gateway.polymarket.us` and does not use the API key. Under the test runner that fetch is disabled and the quote is injected.
 
 - `kill <profile>` cancels orders that profile recorded.
 - `kill --all` cancels those plus every open order the account lists, including ones this process did not record.
@@ -152,7 +163,20 @@ Removing `HALT` does not turn a profile back on. You have to run `live enable` a
 
    Do not put those values in a file in this repo, in `~/.velocity`, or in a prompt. The process loads them only when you enable a profile, when a live order is signed, or when a kill has to call the venue. Log lines on the `velocity.live` logger are scrubbed of those values. They are not written into `live_mode.json` or `live_state.json`.
 
-5. **Paper first.** Run the paper loop until `python -m velocity live status` shows the profile as eligible. Then enable it and type the phrase.
+5. **Paper first.** Run `python -m velocity run --paper` until `python -m velocity live status` shows the profile as eligible. Then enable it and type the phrase. Orders start only when you later run `python -m velocity run --live --profile <profile>`.
+
+## Paper books and Polymarket US books
+
+The paper scan still prices two other venues, and those prices are not the Polymarket US book:
+
+- International Polymarket, public Gamma and CLOB (`gamma-api.polymarket.com`, `clob.polymarket.com`). Venue on those candidates is `polymarket`. This is the close-only international exchange. The live broker never sends those token ids.
+- Kalshi public market data. Venue `kalshi`. Kalshi is not wired for orders.
+
+Polymarket US public market data does not need an API key. The read-only feed uses `https://gateway.polymarket.us` (viewed 5 December 2026): `GET /v1/events` for sports, `GET /v1/markets/{slug}/bbo` for the touch, and `GET /v1/price-history` for the tape. The trading host `https://api.polymarket.us` is separate and stays signed. Candidates from this feed use venue `polymarket_us` and the US market slug as the market id, which is what an order sends as `marketSlug`.
+
+The scanner accepts `polymarket_us` next to `polymarket` and `kalshi`. A paper fill on a US candidate stores `venue: polymarket_us`. The gate counts that trade only when it also has `depth_source`. A winning paper history priced on the international CLOB or on Kalshi does not qualify a profile, even when those rows have `depth_source`.
+
+`run --paper` can paper-trade a US candidate. It still cannot send the order. `run --live` sends only `polymarket_us` candidates, and only for profiles whose mode file says live.
 
 ## Files
 

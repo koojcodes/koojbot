@@ -2,17 +2,20 @@
 
 ``enable`` flips one profile after a typed phrase, the paper gate, and a
 credential check. It does not send an order. ``kill`` reverts to paper and
-cancels resting orders.
+cancels resting orders. ``kill --flatten`` also closes filled positions up
+to the same dollar caps and reports whatever is still open.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from velocity.live.broker import (
+    LiveBroker,
     cancel_orders,
     fresh_state,
     read_state_file,
@@ -90,9 +93,11 @@ def enable_live(
         True,
         (
             "%s is live on Polymarket US with a $50.00 bankroll. "
-            "No order was sent. The next run of this profile can place real orders."
+            "No order was sent. Real orders start only with "
+            "`python -m velocity run --live --profile %s`. "
+            "`run --paper` stays paper."
         )
-        % profile,
+        % (profile, profile),
         0,
     )
 
@@ -141,11 +146,18 @@ def kill_live(
     all_profiles: bool = False,
     client: Optional[object] = None,
     pause: Optional[object] = None,
+    flatten: bool = False,
+    quotes: Optional[object] = None,
+    now: Optional[datetime] = None,
 ) -> CommandResult:
-    """Revert to paper and cancel resting real orders. Does not open new ones."""
+    """Revert to paper and cancel resting real orders.
+
+    With ``flatten``, also close filled positions up to the live caps, then
+    say what is still open. Mode is paper either way. ``--all`` writes HALT
+    after the closes, so the flatten itself is not blocked by that file.
+    """
     if all_profiles:
         names: Tuple[str, ...] = PROFILE_NAMES
-        write_halt(root, "kill")
     else:
         if not profile:
             return CommandResult(False, "name a profile or pass --all", 2)
@@ -155,8 +167,7 @@ def kill_live(
             text = exc.args[0] if exc.args else "unknown profile"
             return CommandResult(False, text, 2)
         names = (profile,)
-    for name in names:
-        write_mode(root, name, "paper", "kill")
+    when = now if now is not None else datetime.now(timezone.utc)
     exchange = client if client is not None else build_client(allow_network=True)
     tracked = list(tracked_orders(root, names))
     listed, list_error = _try_list(exchange)
@@ -166,6 +177,14 @@ def kill_live(
         jobs = _profile_jobs(tracked, order_refs(listed))
     limits = load_limits(root)
     report = cancel_orders(exchange, jobs, retries=limits.cancel_retries, pause=pause)
+    flatten_lines: List[str] = []
+    flatten_failed = False
+    if flatten:
+        flatten_lines, flatten_failed = _flatten_names(root, names, exchange, quotes, when)
+    for name in names:
+        write_mode(root, name, "paper", "kill")
+    if all_profiles:
+        write_halt(root, "kill")
     lines = ["reverted %s to paper" % ", ".join(names)]
     if report.cancelled:
         lines.append("cancelled: %s" % ", ".join(report.cancelled))
@@ -178,8 +197,82 @@ def kill_live(
         )
     if list_error:
         lines.append(list_error)
-    exit_code = 1 if report.failed or list_error else 0
+    lines.extend(flatten_lines)
+    exit_code = 1 if report.failed or list_error or flatten_failed else 0
     return CommandResult(exit_code == 0, "\n".join(lines), exit_code)
+
+
+def _flatten_names(
+    root: Path,
+    names: Sequence[str],
+    exchange: object,
+    quotes: Optional[object],
+    when: datetime,
+) -> Tuple[List[str], bool]:
+    lines: List[str] = []
+    failed = False
+    any_left = False
+    for name in names:
+        status, data = read_state_file(root / name / LIVE_STATE_FILE)
+        positions = data.get("positions") if status == "ok" and isinstance(data, dict) else None
+        if not isinstance(positions, dict) or not positions:
+            continue
+        broker = LiveBroker(profile=name, root=root, client=exchange)
+        market_ids = list(broker.positions)
+        for market_id in market_ids:
+            position = broker.positions.get(market_id)
+            if position is None:
+                continue
+            before = position.shares
+            book = _quote_for(market_id, quotes)
+            if book is None:
+                lines.append(
+                    "still open: %s %s %.4f shares (no book)" % (name, market_id, before)
+                )
+                any_left = True
+                failed = True
+                continue
+            cap_reason = broker._flatten_qty(position, book)[1]
+            result = broker.close_capped(market_id, book, when)
+            remaining = broker.positions.get(market_id)
+            left = remaining.shares if remaining is not None else 0.0
+            closed = before - left
+            if closed > 1e-9:
+                lines.append(
+                    "flattened: %s %s %.4f shares" % (name, market_id, closed)
+                )
+            if left > 1e-6:
+                why = result.reason if not result.accepted else (cap_reason or "partial_fill")
+                lines.append(
+                    "still open: %s %s %.4f shares (%s)" % (name, market_id, left, why)
+                )
+                any_left = True
+                if why not in ("max_per_bet", "exceeds_position_cap", "max_daily_loss", "max_daily_loss_total"):
+                    failed = True
+            elif not result.accepted and closed <= 1e-9:
+                lines.append(
+                    "still open: %s %s %.4f shares (%s)"
+                    % (name, market_id, before, result.reason)
+                )
+                any_left = True
+                if result.reason not in (
+                    "max_per_bet",
+                    "exceeds_position_cap",
+                    "max_daily_loss",
+                    "max_daily_loss_total",
+                ):
+                    failed = True
+    if not any_left:
+        lines.append("still open: none")
+    return lines, failed
+
+
+def _quote_for(market_id: str, quotes: Optional[object]) -> object:
+    if quotes is not None:
+        return quotes(market_id)  # type: ignore[operator]
+    from velocity.feeds.polymarket_us import fetch_bbo
+
+    return fetch_bbo(market_id)
 
 
 def _ensure_bankroll(root: Path, profile: str) -> None:

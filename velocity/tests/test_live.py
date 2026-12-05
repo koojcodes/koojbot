@@ -103,6 +103,8 @@ def _trade(pnl: float, day: str, depth: Optional[str] = "book", **extra: object)
     }
     if depth is not None:
         row["depth_source"] = depth
+    if "venue" not in extra:
+        row["venue"] = "polymarket_us"
     row.update(extra)
     return row
 
@@ -151,6 +153,22 @@ class GateTests(unittest.TestCase):
             _write_history(root, "fade", rows)
             result = evaluate(root, "fade")
             self.assertEqual(result.counted, 1)
+
+    def test_international_and_kalshi_books_do_not_count(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            days = ("2026-12-01", "2026-12-02", "2026-12-03")
+            rows = []
+            for index in range(30):
+                venue = "polymarket" if index % 2 == 0 else "kalshi"
+                rows.append(_trade(2.0, days[index % 3], venue=venue))
+            rows.append(_trade(1.0, "2026-12-04"))
+            rows.append(_trade(1.0, "2026-12-04"))
+            _write_history(root, "halfwallet", rows)
+            result = evaluate(root, "halfwallet")
+            self.assertFalse(result.allowed)
+            self.assertEqual(result.counted, 2)
+            self.assertEqual(result.message, "halfwallet: 2/30 trades, 1/3 days")
 
     def test_net_pnl_is_not_charged_fees_twice(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -563,6 +581,206 @@ class KillTests(unittest.TestCase):
             self.assertEqual(client.cancels, [("ord-listed", "slug")])
             self.assertIn("cancelled: ord-listed", result.message)
 
+    def test_flatten_closes_under_the_cap_and_reports_the_rest(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_mode(root, "sniper", "live", "enable")
+            _write_live_position(root, "sniper", shares=40.0, price=0.50)
+            client = FakeExchange()
+            result = kill_live(
+                root,
+                profile="sniper",
+                client=client,
+                pause=lambda _seconds: None,
+                flatten=True,
+                quotes=lambda _slug: _book(0.50, 0.55),
+                now=WHEN,
+            )
+            self.assertTrue(result.ok)
+            self.assertFalse(is_live(root, "sniper"))
+            self.assertEqual(len(client.orders), 1)
+            body = client.orders[0]
+            self.assertEqual(body["intent"], "ORDER_INTENT_SELL_LONG")
+            notional = float(body["quantity"]) * float(body["price"]["value"])
+            self.assertLessEqual(notional, 12.50 + 1e-6)
+            self.assertIn("flattened: sniper game", result.message)
+            self.assertIn("still open: sniper game", result.message)
+            self.assertIn("max_per_bet", result.message)
+            saved = json.loads((root / "sniper" / "live_state.json").read_text(encoding="utf-8"))
+            self.assertGreater(saved["positions"]["game"]["shares"], 1.0)
+
+    def test_flatten_closes_a_small_position_and_reports_none_left(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_mode(root, "fade", "live", "enable")
+            _write_live_position(root, "fade", shares=10.0, price=0.40)
+            client = FakeExchange()
+            result = kill_live(
+                root,
+                profile="fade",
+                client=client,
+                pause=lambda _seconds: None,
+                flatten=True,
+                quotes=lambda _slug: _book(0.40, 0.46),
+                now=WHEN,
+            )
+            self.assertTrue(result.ok)
+            self.assertIn("flattened: fade game", result.message)
+            self.assertIn("still open: none", result.message)
+            saved = json.loads((root / "fade" / "live_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["positions"], {})
+            self.assertEqual(len(client.orders), 1)
+
+    def test_flatten_without_a_book_leaves_the_position_open(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_mode(root, "every15", "live", "enable")
+            _write_live_position(root, "every15", shares=4.0, price=0.40)
+            client = FakeExchange()
+            result = kill_live(
+                root,
+                profile="every15",
+                client=client,
+                pause=lambda _seconds: None,
+                flatten=True,
+                quotes=lambda _slug: None,
+                now=WHEN,
+            )
+            self.assertEqual(result.exit_code, 1)
+            self.assertFalse(is_live(root, "every15"))
+            self.assertEqual(client.orders, [])
+            self.assertIn("still open: every15 game", result.message)
+            self.assertIn("no book", result.message)
+
+    def test_flatten_stops_when_the_daily_loss_cap_is_already_hit(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_mode(root, "five30", "live", "enable")
+            _write_live_position(root, "five30", shares=4.0, price=0.40, day_realized=-20.0)
+            client = FakeExchange()
+            result = kill_live(
+                root,
+                profile="five30",
+                client=client,
+                pause=lambda _seconds: None,
+                flatten=True,
+                quotes=lambda _slug: _book(0.40, 0.46),
+                now=WHEN,
+            )
+            self.assertTrue(result.ok)
+            self.assertEqual(client.orders, [])
+            self.assertIn("max_daily_loss", result.message)
+            self.assertIn("still open: five30 game", result.message)
+
+
+def _write_live_position(
+    root: Path,
+    profile: str,
+    shares: float,
+    price: float,
+    day_realized: float = 0.0,
+) -> None:
+    folder = root / profile
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "live_state.json").write_text(
+        json.dumps(
+            {
+                "cash": 50.0,
+                "day": "2026-12-05",
+                "day_realized": day_realized,
+                "open_orders": [],
+                "positions": {
+                    "game": {
+                        "shares": shares,
+                        "cost": shares * price,
+                        "avg_price": price,
+                        "opened_at": "2026-12-05T14:00:00Z",
+                        "side": "long",
+                        "title": "game",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+class UsBookTests(unittest.TestCase):
+    def test_public_payload_becomes_a_us_candidate(self) -> None:
+        from velocity.feeds.polymarket_us import (
+            GATEWAY_URL,
+            apply_bbo,
+            apply_history,
+            book_from_bbo,
+            parse_sports_payload,
+            to_candidate,
+        )
+
+        pending = parse_sports_payload(
+            {
+                "events": [
+                    {
+                        "title": "Lakers at Celtics",
+                        "live": True,
+                        "active": True,
+                        "closed": False,
+                        "category": "sports",
+                        "markets": [
+                            {
+                                "slug": "aec-nba-lal-bos",
+                                "question": "Lakers vs Celtics",
+                                "active": True,
+                                "closed": False,
+                                "status": "MARKET_STATUS_OPEN",
+                                "sportsMarketType": "SPORTS_MARKET_TYPE_MONEYLINE",
+                                "bestBidQuote": {"value": "0.40", "currency": "USD"},
+                                "bestAskQuote": {"value": "0.44", "currency": "USD"},
+                                "volume24hr": 5000,
+                            },
+                            {
+                                "slug": "prop-player",
+                                "sportsMarketType": "SPORTS_MARKET_TYPE_PROP",
+                                "active": True,
+                                "bestAskQuote": {"value": "0.50", "currency": "USD"},
+                            },
+                        ],
+                    }
+                ]
+            },
+            WHEN,
+        )
+        self.assertEqual([item.market_id for item in pending], ["aec-nba-lal-bos"])
+        apply_bbo(
+            pending[0],
+            {
+                "marketData": {
+                    "bestBid": {"value": "0.41", "currency": "USD"},
+                    "bestAsk": {"value": "0.43", "currency": "USD"},
+                    "bidDepth": "100",
+                    "askDepth": "80",
+                }
+            },
+        )
+        apply_history(
+            pending[0],
+            {
+                "history": [
+                    {"timestamp": WHEN.timestamp() - 600, "longPrice": 0.30},
+                    {"timestamp": WHEN.timestamp() - 60, "longPrice": 0.42},
+                ]
+            },
+            WHEN.timestamp(),
+        )
+        candidate = to_candidate(pending[0])
+        self.assertEqual(candidate.venue, "polymarket_us")
+        self.assertEqual(candidate.market_id, "aec-nba-lal-bos")
+        self.assertAlmostEqual(candidate.book.best_bid or 0.0, 0.41)
+        self.assertGreater(candidate.price_velocity, 0.0)
+        book = book_from_bbo({"bestBid": None, "bestAsk": None})
+        self.assertIsNone(book)
+        self.assertEqual(GATEWAY_URL, "https://gateway.polymarket.us")
+        self.assertNotIn("api.polymarket.us", GATEWAY_URL)
+
 
 class SecretTests(unittest.TestCase):
     def test_secret_never_enters_the_payload_or_the_log(self) -> None:
@@ -671,6 +889,7 @@ class EngineTests(unittest.TestCase):
                 config=velocity_config_for(EVERY15),
                 state_dir=root / "every15",
                 profile=EVERY15,
+                allow_live=True,
             )
             client = FakeExchange()
             engine._live_client = client
@@ -691,6 +910,7 @@ class EngineTests(unittest.TestCase):
                 config=velocity_config_for(EVERY15),
                 state_dir=root / "every15",
                 profile=EVERY15,
+                allow_live=True,
             )
             client = FakeExchange()
             engine._live_client = client
@@ -715,6 +935,33 @@ class EngineTests(unittest.TestCase):
                 asyncio.run(engine.step(WHEN, observation=Observation()))
             self.assertTrue(engine.config.paper_only)
 
+    def test_paper_step_ignores_a_live_mode_file(self) -> None:
+        from velocity.engine.loop import Observation, VelocityEngine
+        from velocity.profiles import EVERY15, velocity_config_for
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_mode(root, "every15", "live", "enable")
+            engine = VelocityEngine(
+                config=velocity_config_for(EVERY15),
+                state_dir=root / "every15",
+                profile=EVERY15,
+            )
+            client = FakeExchange()
+            engine._live_client = client
+
+            def boom(*_args: object, **_kwargs: object) -> None:
+                raise AssertionError("paper cycle reached the live broker")
+
+            with patch("velocity.live.broker.LiveBroker", side_effect=boom):
+                with patch("velocity.live.keys.load_keys", side_effect=boom):
+                    asyncio.run(engine.step(WHEN, observation=Observation()))
+            self.assertFalse(engine._allow_live)
+            self.assertFalse(engine._routing_live())
+            self.assertIsNone(engine._live)
+            self.assertEqual(client.orders, [])
+            self.assertTrue(is_live(root, "every15"))
+
 
 class CommandTests(unittest.TestCase):
     def test_cli_enable_requires_the_phrase_and_prints_no_order(self) -> None:
@@ -735,6 +982,75 @@ class CommandTests(unittest.TestCase):
             self.assertIn("No order was sent", buf.getvalue())
             self.assertNotIn(SECRET, buf.getvalue())
             self.assertTrue(is_live(root, "every15"))
+
+    def test_run_paper_cannot_reach_the_live_broker(self) -> None:
+        from velocity.__main__ import main
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_mode(root, "every15", "live", "enable")
+            seen = {}
+
+            async def fake_run(engines, poll_interval=30.0, max_cycles=None):
+                seen["flags"] = [
+                    (engine.profile.name, engine._allow_live, engine._routing_live())
+                    for engine in engines
+                ]
+
+            with patch("velocity.live.broker.LiveBroker", side_effect=AssertionError("live broker")):
+                with patch("velocity.engine.runner.run_profiles", fake_run):
+                    code = main(["run", "--paper", "--profile", "all", "--state-dir", tmp])
+            self.assertEqual(code, 0)
+            self.assertTrue(seen["flags"])
+            self.assertTrue(all(not flag and not routing for _name, flag, routing in seen["flags"]))
+            self.assertTrue(is_live(root, "every15"))
+
+    def test_run_live_refuses_a_paper_profile(self) -> None:
+        from velocity.__main__ import main
+
+        with TemporaryDirectory() as tmp:
+            buf = StringIO()
+            with redirect_stdout(buf):
+                code = main(["run", "--live", "--profile", "every15", "--state-dir", tmp])
+            self.assertEqual(code, 2)
+            self.assertIn("not live", buf.getvalue())
+            self.assertFalse((Path(tmp) / "every15" / "live_mode.json").exists())
+
+    def test_run_live_arms_only_profiles_whose_mode_says_live(self) -> None:
+        from velocity.__main__ import main
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_mode(root, "sniper", "live", "enable")
+            seen = {}
+
+            async def fake_run(engines, poll_interval=30.0, max_cycles=None):
+                seen["flags"] = {
+                    engine.profile.name: (engine._allow_live, engine._routing_live())
+                    for engine in engines
+                }
+
+            with patch("velocity.engine.runner.run_profiles", fake_run):
+                code = main(["run", "--live", "--profile", "all", "--state-dir", tmp])
+            self.assertEqual(code, 0)
+            self.assertEqual(seen["flags"]["sniper"], (True, True))
+            for name in ("every15", "five30", "halfwallet", "fade"):
+                self.assertEqual(seen["flags"][name], (False, False))
+            self.assertTrue(is_live(root, "sniper"))
+
+    def test_cli_kill_flatten_flag_is_forwarded(self) -> None:
+        from velocity.__main__ import main
+        from velocity.live.control import CommandResult
+
+        with TemporaryDirectory() as tmp:
+            with patch(
+                "velocity.live.control.kill_live",
+                return_value=CommandResult(True, "still open: none", 0),
+            ) as mocked:
+                with redirect_stdout(StringIO()):
+                    code = main(["live", "kill", "sniper", "--flatten", "--state-dir", tmp])
+            self.assertEqual(code, 0)
+            self.assertTrue(mocked.call_args.kwargs["flatten"])
 
     def test_gitignore_blocks_key_material(self) -> None:
         root = Path(__file__).resolve().parents[2]

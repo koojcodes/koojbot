@@ -78,7 +78,7 @@ class ScannerConfig:
         "politics",
         "political",
     )
-    allowed_venues: Tuple[str, ...] = ("kalshi", "polymarket")
+    allowed_venues: Tuple[str, ...] = ("kalshi", "polymarket", "polymarket_us")
     liquidity_weight: float = 0.5
     velocity_weight: float = 0.5
     max_candidates: int = 10

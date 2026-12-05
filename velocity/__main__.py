@@ -3,6 +3,7 @@
 Usage:
     python -m velocity run --paper --profile every15
     python -m velocity run --paper --profile all
+    python -m velocity run --live --profile sniper
     python -m velocity run --once --profile all
     python -m velocity scoreboard
     python -m velocity scoreboard --json
@@ -11,6 +12,7 @@ Usage:
     python -m velocity live status
     python -m velocity live enable sniper
     python -m velocity live kill --all
+    python -m velocity live kill sniper --flatten
 """
 
 from __future__ import annotations
@@ -85,7 +87,12 @@ def _print_summary(summary: dict) -> None:
 
 
 def _run_loop(args: argparse.Namespace) -> int:
-    """Run one profile, or all five on a shared scan."""
+    """Run one profile, or all five on a shared scan.
+
+    ``--paper`` and ``--once`` never read ``live_mode.json``. ``--live``
+    routes only profiles whose mode file says live, and refuses to start
+    when none of the named profiles are live. The others stay on paper.
+    """
     from velocity.engine.runner import (
         build_profile_engines,
         format_cycle,
@@ -101,7 +108,32 @@ def _run_loop(args: argparse.Namespace) -> int:
         return 2
 
     root = _state_root(args)
-    engines = build_profile_engines(root, names)
+    if getattr(args, "live", False):
+        from velocity.live.mode import is_live
+
+        live_names = tuple(name for name in names if is_live(root, name))
+        if not live_names:
+            if len(names) == 1:
+                print("%s is not live. Refusing to start." % names[0])
+            else:
+                print("no requested profile is live. Refusing to start.")
+            print("run --paper ignores live mode and stays paper.")
+            return 2
+        engines = build_profile_engines(root, names, allow_live=True)
+        paper_names = [name for name in names if name not in live_names]
+        print("Starting live profiles: %s" % ", ".join(live_names))
+        if paper_names:
+            print("Staying paper in this process: %s" % ", ".join(paper_names))
+        print("State root: %s" % root)
+        print("Press Ctrl+C to stop.\n")
+        try:
+            asyncio.run(run_profiles(engines, poll_interval=args.interval))
+        except KeyboardInterrupt:
+            print("\nStopping...")
+            stop_profiles(engines)
+        return 0
+
+    engines = build_profile_engines(root, names, allow_live=False)
 
     if args.once:
         print("Running one paper cycle for: %s" % ", ".join(names))
@@ -279,12 +311,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     run_group.add_argument(
         "--paper",
         action="store_true",
-        help="Run continuous paper trading",
+        help="Run continuous paper trading. Ignores live mode.",
     )
     run_group.add_argument(
         "--once",
         action="store_true",
-        help="Run a single cycle then exit",
+        help="Run a single paper cycle then exit. Ignores live mode.",
+    )
+    run_group.add_argument(
+        "--live",
+        action="store_true",
+        help=(
+            "Run profiles whose mode file says live. Refuses when none do. "
+            "Other named profiles stay paper in this process."
+        ),
     )
     run_parser.add_argument(
         "--interval",
@@ -349,6 +389,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     kill.add_argument("profile_name", nargs="?", metavar="profile")
     kill.add_argument("--all", action="store_true", help="Revert every profile and write HALT")
+    kill.add_argument(
+        "--flatten",
+        action="store_true",
+        help="Also close filled positions up to the live caps, and print what remains open",
+    )
 
     args = parser.parse_args(argv)
 
@@ -403,6 +448,7 @@ def _live_command(args: argparse.Namespace) -> int:
                 root,
                 profile=args.profile_name,
                 all_profiles=bool(args.all),
+                flatten=bool(args.flatten),
             )
             print(result.message)
             return result.exit_code

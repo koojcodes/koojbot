@@ -1,8 +1,9 @@
 """Paper-history gate for turning one profile live.
 
-Profitability, expectancy, and drawdown are judged on ``net_pnl``. Only
-closed trades that carry a ``depth_source`` count, so older fills from
-before realistic fees and slippage cannot qualify a profile. Missing
+Profitability, expectancy, and drawdown are judged on ``net_pnl``. A trade
+counts only when it has a ``depth_source`` and ``venue`` is
+``polymarket_us``. International Polymarket and Kalshi paper fills, and
+older fills from before realistic fees, cannot qualify a profile. Missing
 ``fees``, ``entry_slippage_cost``, and ``exit_slippage_cost`` are 0 and
 are not subtracted a second time when ``net_pnl`` is already present.
 """
@@ -16,6 +17,8 @@ from typing import List, Optional, Sequence, Tuple
 
 from velocity.live.limits import LiveLimits, normalize
 from velocity.persistence.store import STATE_FILE
+
+US_VENUE = "polymarket_us"
 
 
 @dataclass(frozen=True)
@@ -40,7 +43,7 @@ def evaluate(root: Path, profile: str, limits: Optional[LiveLimits] = None) -> G
     """Judge ``<root>/<profile>/paper_state.json`` against the live gate."""
     chosen = normalize(limits if limits is not None else LiveLimits())
     rows = _load_history(root / profile / STATE_FILE)
-    counted = [row for row in rows if _has_depth_source(row)]
+    counted = [row for row in rows if _qualifies(row)]
     ordered = sorted(
         enumerate(counted),
         key=lambda item: (str(item[1].get("exit_ts") or ""), item[0]),
@@ -134,6 +137,17 @@ def _amount(row: dict, key: str) -> float:
         return float(row[key])
     except (TypeError, ValueError):
         return 0.0
+
+
+def _qualifies(row: dict) -> bool:
+    return _has_depth_source(row) and _is_us_venue(row)
+
+
+def _is_us_venue(row: dict) -> bool:
+    value = row.get("venue")
+    if not isinstance(value, str):
+        return False
+    return value.strip().lower() == US_VENUE
 
 
 def _has_depth_source(row: dict) -> bool:

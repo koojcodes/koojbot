@@ -23,14 +23,22 @@ from velocity.profiles import (
 def build_profile_engines(
     root: Path,
     names: Optional[Sequence[str]] = None,
+    allow_live: bool = False,
 ) -> List[VelocityEngine]:
     """One engine per profile, each writing to ``root/<profile>/``.
 
     A legacy ``root/paper_state.json`` is copied into ``every15`` the first
-    time, and left in place.
+    time, and left in place. ``allow_live`` is set only by ``run --live``,
+    and only on profiles whose mode file says live. The default leaves
+    every engine on the paper broker and does not read ``live_mode.json``.
     """
     migrate_legacy_state(root)
     chosen = tuple(names) if names is not None else PROFILE_NAMES
+    live_names = set()
+    if allow_live:
+        from velocity.live.mode import is_live
+
+        live_names = {name for name in chosen if is_live(root, name)}
     engines: List[VelocityEngine] = []
     for name in chosen:
         spec = load_profile(root, name)
@@ -39,6 +47,7 @@ def build_profile_engines(
                 config=velocity_config_for(spec),
                 state_dir=root / spec.name,
                 profile=spec,
+                allow_live=spec.name in live_names,
             )
         )
     return engines
