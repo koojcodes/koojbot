@@ -1,10 +1,13 @@
 """CLI entry point for velocity paper trading.
 
 Usage:
-    python -m velocity run --paper           # Run continuous paper trading loop
-    python -m velocity run --once            # Run a single cycle (dry run)
-    python -m velocity status                # Show current state
-    python -m velocity history               # Show trade history
+    python -m velocity run --paper --profile every15
+    python -m velocity run --paper --profile all
+    python -m velocity run --once --profile all
+    python -m velocity scoreboard
+    python -m velocity scoreboard --json
+    python -m velocity status --profile sniper
+    python -m velocity history --profile fade
 """
 
 from __future__ import annotations
@@ -12,182 +15,241 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence, Tuple
+
+
+def _state_root(args: argparse.Namespace) -> Path:
+    from velocity.persistence.store import DEFAULT_STATE_DIR
+
+    if args.state_dir:
+        return Path(args.state_dir)
+    return DEFAULT_STATE_DIR
+
+
+def _profile_names(args: argparse.Namespace, default: str) -> Tuple[str, ...]:
+    from velocity.profiles import PROFILE_NAMES, get_profile
+
+    raw = (args.profile or default).strip().lower()
+    if raw == "all":
+        return PROFILE_NAMES
+    get_profile(raw)
+    return (raw,)
+
+
+def _print_ranked(result: object) -> None:
+    ranked = getattr(result, "ranked", ())
+    if not ranked:
+        print("Ranked candidates: none qualified")
+        rejections = getattr(result, "rejections", {})
+        if rejections:
+            parts = ["%s=%d" % (reason, count) for reason, count in sorted(rejections.items())]
+            print("Rejections: " + ", ".join(parts))
+        return
+    print("Ranked candidates:")
+    for index, item in enumerate(ranked, start=1):
+        book = item.candidate.book
+        print("  %d. [%s] %s" % (index, item.candidate.venue, item.candidate.title))
+        print(
+            "     score=%.3f  vel=%+.4f/min  hit=%.2f  ret=%.2f  bid=%.3f  ask=%.3f"
+            % (
+                item.sweet_spot,
+                item.candidate.price_velocity,
+                item.candidate.hit_probability,
+                item.candidate.expected_return,
+                book.best_bid or 0.0,
+                book.best_ask or 0.0,
+            )
+        )
+
+
+def _print_summary(summary: dict) -> None:
+    name = summary.get("profile") or "velocity"
+    print("=== %s ===" % name)
+    print("Bankroll:    $%.2f" % summary.get("bankroll", 0))
+    print("Cash:        $%.2f" % summary.get("cash", 0))
+    print("Peak:        $%.2f" % summary.get("peak", 0))
+    print("Stake:       $%.2f" % summary.get("stake", 0))
+    print("Closed:      %s trades" % summary.get("closed_trades", 0))
+    print("Open:        %s positions" % summary.get("open_positions", 0))
+    exp = summary.get("expectancy")
+    if exp is not None:
+        print("Expectancy:  $%.2f" % exp)
+    if summary.get("halted"):
+        print("Status:      HALTED (daily loss limit)")
+    else:
+        print("Status:      Active")
 
 
 def _run_loop(args: argparse.Namespace) -> int:
-    """Run the paper trading loop."""
-    from velocity.config import VelocityConfig
-    from velocity.engine.loop import VelocityEngine
+    """Run one profile, or all five on a shared scan."""
+    from velocity.engine.runner import (
+        build_profile_engines,
+        format_cycle,
+        run_cycle,
+        run_profiles,
+        stop_profiles,
+    )
 
-    state_dir: Optional[Path] = None
-    if args.state_dir:
-        state_dir = Path(args.state_dir)
+    try:
+        names = _profile_names(args, "every15")
+    except KeyError as exc:
+        print(exc.args[0] if exc.args else "unknown profile")
+        return 2
 
-    config = VelocityConfig()
-    engine = VelocityEngine(config=config, state_dir=state_dir)
+    root = _state_root(args)
+    engines = build_profile_engines(root, names)
 
     if args.once:
-        print("Running single cycle (--once mode)...")
-        result = asyncio.run(engine.step())
-
-        print("\n=== Cycle Result @ %s ===" % result.timestamp.strftime("%Y-%m-%d %H:%M:%S UTC"))
-        print("Candidates found:     %s" % result.candidates_found)
-        print("Candidates qualified: %s" % result.candidates_qualified)
-
-        if result.ranked:
-            print("\nRanked candidates:")
-            for index, item in enumerate(result.ranked, start=1):
-                book = item.candidate.book
-                print(
-                    "  %d. [%s] %s"
-                    % (index, item.candidate.venue, item.candidate.title)
-                )
-                print(
-                    "     score=%.3f  vel=%+.4f/min  hit=%.2f  ret=%.2f  bid=%.3f  ask=%.3f"
-                    % (
-                        item.sweet_spot,
-                        item.candidate.price_velocity,
-                        item.candidate.hit_probability,
-                        item.candidate.expected_return,
-                        book.best_bid or 0.0,
-                        book.best_ask or 0.0,
-                    )
-                )
-        else:
-            print("\nRanked candidates: none qualified")
-            if result.rejections:
-                parts = ["%s=%d" % (reason, count) for reason, count in sorted(result.rejections.items())]
-                print("Rejections: " + ", ".join(parts))
-
-        if result.trade_opened:
-            print("\nTrade opened:         %s" % result.trade_opened)
-        else:
-            print("\nTrade opened:         None")
-
-        if result.trades_closed:
-            print(f"Trades closed:        {', '.join(result.trades_closed)}")
-        else:
-            print("Trades closed:        None")
-
-        summary = engine.get_state_summary()
-        print(f"\n=== Current State ===")
-        print("Bankroll:    $%.2f" % summary.get("bankroll", 0))
-        print("Cash:        $%.2f" % summary.get("cash", 0))
-        print(f"Peak:        ${summary.get('peak', 0):.2f}")
-        print(f"Stake:       ${summary.get('stake', 0):.2f}")
-        print(f"Closed:      {summary.get('closed_trades', 0)} trades")
-        print(f"Open:        {summary.get('open_positions', 0)} positions")
-        exp = summary.get('expectancy')
-        if exp is not None:
-            print(f"Expectancy:  ${exp:.2f}")
-        if summary.get('halted'):
-            print("Status:      HALTED (daily loss limit)")
-        else:
-            print("Status:      Active")
-
-        if result.errors:
-            print(f"\nErrors:")
-            for err in result.errors:
-                print(f"  - {err}")
-
+        print("Running one paper cycle for: %s" % ", ".join(names))
+        results = asyncio.run(run_cycle(engines))
+        if results:
+            print(
+                "\n=== Cycle @ %s ==="
+                % results[0].timestamp.strftime("%Y-%m-%d %H:%M:%S UTC")
+            )
+            _print_ranked(results[0])
+        print()
+        print(format_cycle(engines, results))
+        print()
+        for engine in engines:
+            _print_summary(engine.get_state_summary())
+            print()
         return 0
 
-    else:
-        print("Starting paper trading loop (--paper mode)...")
-        print("Press Ctrl+C to stop.\n")
-
-        try:
-            asyncio.run(engine.run(poll_interval=args.interval))
-        except KeyboardInterrupt:
-            print("\nStopping...")
-            engine.stop()
-
-        return 0
+    print("Starting paper profiles: %s" % ", ".join(names))
+    print("State root: %s" % root)
+    print("Press Ctrl+C to stop.\n")
+    try:
+        asyncio.run(run_profiles(engines, poll_interval=args.interval))
+    except KeyboardInterrupt:
+        print("\nStopping...")
+        stop_profiles(engines)
+    return 0
 
 
 def _show_status(args: argparse.Namespace) -> int:
-    """Show current state."""
-    from velocity.config import VelocityConfig
-    from velocity.engine.loop import VelocityEngine
+    """Show one profile's state."""
     from velocity.persistence.store import load_state
+    from velocity.profiles import migrate_legacy_state
 
-    state_dir: Optional[Path] = None
-    if args.state_dir:
-        state_dir = Path(args.state_dir)
+    try:
+        names = _profile_names(args, "every15")
+    except KeyError as exc:
+        print(exc.args[0] if exc.args else "unknown profile")
+        return 2
+    if len(names) != 1:
+        print("status shows one profile. Use `scoreboard` to compare all five.")
+        return 2
 
-    state = load_state(state_dir)
+    root = _state_root(args)
+    migrate_legacy_state(root)
+    state = load_state(root / names[0])
 
-    print("=== Velocity Paper Trading Status ===\n")
-    print(f"Bankroll:        ${state.bankroll:.2f}")
-    print(f"Peak:            ${state.peak:.2f}")
-    print(f"Current stake:   ${state.stake:.2f}")
-    print(f"Closed trades:   {state.closed_count}")
-    print(f"Open positions:  {len(state.positions)}")
-    print(f"Day start:       ${state.day_start_bankroll:.2f}")
-    print(f"Current day:     {state.current_day}")
-    print(f"Halted:          {'Yes' if state.halted else 'No'}")
-    print(f"Halved at $200:  {'Yes' if state.halved_at_200 else 'No'}")
-    print(f"Last updated:    {state.last_updated or 'Never'}")
+    print("=== Velocity Paper Status (%s) ===\n" % names[0])
+    print("Bankroll:        $%.2f" % state.bankroll)
+    print("Cash:            $%.2f" % state.cash)
+    print("Peak:            $%.2f" % state.peak)
+    print("Current stake:   $%.2f" % state.stake)
+    print("Closed trades:   %s" % state.closed_count)
+    print("Open positions:  %s" % len(state.positions))
+    print("Day start:       $%.2f" % state.day_start_bankroll)
+    print("Current day:     %s" % state.current_day)
+    print("Halted:          %s" % ("Yes" if state.halted else "No"))
+    print("Halved at $200:  %s" % ("Yes" if state.halved_at_200 else "No"))
+    print("Window entries:  %s" % state.entries_this_window)
+    print("Last updated:    %s" % (state.last_updated or "Never"))
 
     if state.positions:
-        print(f"\n=== Open Positions ===")
+        print("\n=== Open Positions ===")
         for mid, pos in state.positions.items():
-            print(f"  {pos.venue}:{mid}")
-            print(f"    {pos.shares:.2f} shares @ ${pos.avg_price:.4f} = ${pos.cost:.2f}")
+            print("  %s %s:%s" % (pos.side, pos.venue, mid))
+            print("    %.2f shares @ $%.4f = $%.2f" % (pos.shares, pos.avg_price, pos.cost))
 
     if state.net_pnls:
         recent = state.net_pnls[-10:]
         total = sum(state.net_pnls)
-        print(f"\n=== P&L Summary ===")
-        print(f"Total net P&L:   ${total:.2f}")
-        print(f"Recent trades:   {[f'${p:.2f}' for p in recent]}")
-
+        print("\n=== P&L Summary ===")
+        print("Total net P&L:   $%.2f" % total)
+        print("Recent trades:   %s" % ["$%.2f" % pnl for pnl in recent])
     return 0
 
 
 def _show_history(args: argparse.Namespace) -> int:
-    """Show trade history."""
+    """Show one profile's trade history."""
     from velocity.persistence.store import load_state
+    from velocity.profiles import migrate_legacy_state
 
-    state_dir: Optional[Path] = None
-    if args.state_dir:
-        state_dir = Path(args.state_dir)
+    try:
+        names = _profile_names(args, "every15")
+    except KeyError as exc:
+        print(exc.args[0] if exc.args else "unknown profile")
+        return 2
+    if len(names) != 1:
+        print("history shows one profile. Pass --profile <name>.")
+        return 2
 
-    state = load_state(state_dir)
+    root = _state_root(args)
+    migrate_legacy_state(root)
+    state = load_state(root / names[0])
 
     if not state.trade_history:
-        print("No trade history found.")
+        print("No trade history for %s." % names[0])
         return 0
 
     limit = args.limit or 20
     trades = state.trade_history[-limit:]
-
-    print(f"=== Last {len(trades)} Trades ===\n")
+    print("=== Last %d Trades (%s) ===\n" % (len(trades), names[0]))
 
     for trade in trades:
         pnl_sign = "+" if trade.net_pnl >= 0 else ""
-        print(f"{trade.exit_ts}")
-        print(f"  {trade.venue}:{trade.market_id}")
-        print(f"  {trade.side.upper()} {trade.shares:.2f} @ {trade.entry_price:.4f} -> {trade.exit_price:.4f}")
-        print(f"  P&L: {pnl_sign}${trade.net_pnl:.2f} ({trade.exit_reason})")
+        print(trade.exit_ts)
+        print("  %s:%s" % (trade.venue, trade.market_id))
+        print(
+            "  %s %.2f @ %.4f -> %.4f"
+            % (trade.side.upper(), trade.shares, trade.entry_price, trade.exit_price)
+        )
+        print("  P&L: %s$%.2f (%s)" % (pnl_sign, trade.net_pnl, trade.exit_reason))
         if trade.decision_latency_ms:
-            print(f"  Latency: {trade.decision_latency_ms:.0f}ms")
+            print("  Latency: %.0fms" % trade.decision_latency_ms)
         print()
 
     if state.daily_summaries:
         print("=== Daily Summaries ===\n")
         for summary in state.daily_summaries[-7:]:
-            print(f"{summary.date}: {summary.trades} trades, "
-                  f"${summary.pnl:+.2f} P&L, "
-                  f"{summary.win_rate:.0%} win rate")
-
+            print(
+                "%s: %d trades, $%+.2f P&L, %.0f%% win rate"
+                % (summary.date, summary.trades, summary.pnl, summary.win_rate * 100.0)
+            )
     return 0
 
 
-def main() -> int:
+def _show_scoreboard(args: argparse.Namespace) -> int:
+    """Print every profile, best bankroll first."""
+    from velocity.profiles import migrate_legacy_state
+    from velocity.scoreboard import format_scoreboard, load_scoreboard, write_scoreboard
+
+    root = _state_root(args)
+    migrate_legacy_state(root)
+    try:
+        if args.profile and args.profile != "all":
+            names: Optional[Sequence[str]] = _profile_names(args, "all")
+        else:
+            names = None
+    except KeyError as exc:
+        print(exc.args[0] if exc.args else "unknown profile")
+        return 2
+
+    rows = load_scoreboard(root, names)
+    print(format_scoreboard(rows))
+    if args.json:
+        path = Path(args.json_path) if args.json_path else root / "scoreboard.json"
+        write_scoreboard(rows, path)
+        print("\nWrote %s" % path)
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
     """Main entry point."""
     parser = argparse.ArgumentParser(
         prog="velocity",
@@ -196,12 +258,20 @@ def main() -> int:
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument(
         "--state-dir",
-        help="Directory for state files (default: ~/.velocity)",
+        help="Root directory for profile state (default: ~/.velocity)",
+    )
+    shared.add_argument(
+        "--profile",
+        default=None,
+        help=(
+            "every15, five30, halfwallet, sniper, fade, or all. "
+            "Default is every15 for run/status/history and all for scoreboard."
+        ),
     )
 
     subparsers = parser.add_subparsers(dest="command", help="Commands")
 
-    run_parser = subparsers.add_parser("run", parents=[shared], help="Run the trading loop")
+    run_parser = subparsers.add_parser("run", parents=[shared], help="Run the paper loop")
     run_group = run_parser.add_mutually_exclusive_group(required=True)
     run_group.add_argument(
         "--paper",
@@ -220,9 +290,11 @@ def main() -> int:
         help="Poll interval in seconds (default: 30)",
     )
 
-    status_parser = subparsers.add_parser("status", parents=[shared], help="Show current state")
+    subparsers.add_parser("status", parents=[shared], help="Show one profile's state")
 
-    history_parser = subparsers.add_parser("history", parents=[shared], help="Show trade history")
+    history_parser = subparsers.add_parser(
+        "history", parents=[shared], help="Show one profile's trades"
+    )
     history_parser.add_argument(
         "--limit",
         type=int,
@@ -230,17 +302,34 @@ def main() -> int:
         help="Number of trades to show (default: 20)",
     )
 
-    args = parser.parse_args()
+    board = subparsers.add_parser(
+        "scoreboard",
+        parents=[shared],
+        help="Compare profile bankrolls",
+    )
+    board.add_argument(
+        "--json",
+        action="store_true",
+        help="Also write scoreboard.json",
+    )
+    board.add_argument(
+        "--json-path",
+        default=None,
+        help="Where to write scoreboard.json (default: <state-dir>/scoreboard.json)",
+    )
+
+    args = parser.parse_args(argv)
 
     if args.command == "run":
         return _run_loop(args)
-    elif args.command == "status":
+    if args.command == "status":
         return _show_status(args)
-    elif args.command == "history":
+    if args.command == "history":
         return _show_history(args)
-    else:
-        parser.print_help()
-        return 1
+    if args.command == "scoreboard":
+        return _show_scoreboard(args)
+    parser.print_help()
+    return 1
 
 
 if __name__ == "__main__":

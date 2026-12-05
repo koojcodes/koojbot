@@ -10,17 +10,21 @@ The existing `bot/` NFL engine is untouched. Nothing in this folder is wired int
 # Install dependencies (httpx is required for live feeds)
 pip install httpx
 
-# Run a single cycle to test connectivity
-python -m velocity run --once
+# One dry cycle for every profile, on one shared scan
+python -m velocity run --once --profile all
 
-# Run continuous paper trading
-python -m velocity run --paper
+# Run all five paper wallets until Ctrl+C
+python -m velocity run --paper --profile all
 
-# Check current state
-python -m velocity status
+# Or the same launcher
+python -m velocity.scripts.run_all
 
-# View trade history
-python -m velocity history --limit 50
+# One profile only
+python -m velocity run --paper --profile sniper
+
+# Compare the wallets
+python -m velocity scoreboard
+python -m velocity scoreboard --json
 ```
 
 ## Hard Rules
@@ -29,7 +33,7 @@ python -m velocity history --limit 50
 - No live order path, no exchange SDK, no API keys for order placement.
 - Buys pay the best ask. Sells hit the best bid. Marks use the bid.
 - A position comes off on a momentum reversal, at the end of the trade window, or on a hard stop. It is not held to resolution.
-- One trade is at most 25% of the bankroll, and it never spends the whole bankroll.
+- Adaptive profiles still cap one trade at 25% of the bankroll. `halfwallet` is the exception and bets 50% of current cash, still strictly under 100%. A profile never spends the whole bankroll.
 
 ## Strategy
 
@@ -69,6 +73,34 @@ Exit priority is hard stop, then reversal, then the window. A long reversal is a
 
 The hard stop and the retrace distance are scaffold defaults (15% of cost, and 0.03 in price). The spec requires both exits and does not name the figures. Liquidity floors, the 24-hour horizon, and the sweet-spot centers are scaffold defaults too. Named stake, bankroll, window, halt, and Kelly rules are the spec.
 
+## Profiles
+
+Five paper experiments share each scan and keep separate $50 wallets. State for a profile lives in `~/.velocity/<profile>/` (`paper_state.json`, `trades.log`, `daily_summary.json`). A pre-profile `~/.velocity/paper_state.json` is copied into `every15` on first use and left where it was.
+
+The window is a budget, not a timer. A profile trades when its setup shows up, and skips the window when nothing qualifies. Clock windows are aligned to unix time. Thresholds are the fields on each `ProfileSpec`. Drop a `thresholds.json` into that profile's directory to override them; `name` and `paper_only` stay locked. A bad overlay is ignored.
+
+| Profile | Budget | What it does |
+| --- | --- | --- |
+| `every15` | 1 trade / 15 min | Best qualified name, adaptive size. Skip the window if the scan is empty. |
+| `five30` | 5 trades / 30 min | One new name per cycle, adaptive size, up to five open. |
+| `halfwallet` | 1 trade / 60 min | Half of current cash on the single best name. A score of 0.80 or better is taken immediately; otherwise the best name seen in the hour is taken in the last five minutes. A 20% drawdown bets the $5 base stake instead of half the wallet. |
+| `sniper` | 1 trade / 15 min | Top sweet-spot score at least 0.80, and either a sharp velocity (0.03 per minute) or a live game that just started or just changed score. Adaptive size times 2, still inside the 25% cap. |
+| `fade` | 1 trade / 15 min | A move of 0.06 or more over 3 minutes is faded: up is shorted, down is bought. Exit on a 40% retrace of that move, a momentum turn, a 15% hard stop, or the 15-minute hold. |
+
+Every profile keeps the hard stop, the momentum-reversal exit, and the drawdown brake (20% off the peak resets the adaptive stake; a 40% day loss halts new trades). `halfwallet` uses the halt and, while the 20% drawdown is open, the $5 stake instead of a half-wallet bet.
+
+```bash
+python -m velocity run --paper --profile every15
+python -m velocity run --paper --profile all
+python -m velocity run --once --profile fade
+python -m velocity scoreboard
+python -m velocity scoreboard --json
+python -m velocity status --profile five30
+python -m velocity history --profile halfwallet
+```
+
+`scoreboard` prints bankroll, P&L in dollars and percent versus the $50 start, trade count, win rate, expectancy, max drawdown, and open positions, best bankroll first. `--json` also writes `~/.velocity/scoreboard.json`.
+
 ## CLI Usage
 
 ```bash
@@ -106,13 +138,14 @@ Feeds handle rate limits and transient failures with exponential backoff.
 
 ## State Persistence
 
-State is persisted to `~/.velocity/` by default:
+Each profile persists to `~/.velocity/<profile>/`:
 
-- `paper_state.json` - Bankroll, positions, sizing state
+- `paper_state.json` - Bankroll, positions, sizing state, window budget
 - `trades.log` - Human-readable trade log
 - `daily_summary.json` - Per-day P&L summaries
+- `thresholds.json` - Optional overrides for that profile's knobs
 
-State survives restarts. To reset, delete the state directory.
+`python -m velocity scoreboard --json` writes `~/.velocity/scoreboard.json`. State survives restarts. To reset one wallet, delete that profile directory. A legacy `~/.velocity/paper_state.json` from the single-wallet build is copied into `every15` once and is not deleted.
 
 ## Layout
 
@@ -132,6 +165,9 @@ velocity/
   metrics/performance.py  P&L, expectancy, latency
   engine/window.py        15-minute adaptive window
   engine/loop.py          main trading loop
+  engine/runner.py        shared scan across profiles
+  profiles.py             every15, five30, halfwallet, sniper, fade
+  scoreboard.py           cross-profile comparison
   feeds/base.py           feed protocols
   feeds/polymarket.py     Polymarket Gamma + CLOB
   feeds/kalshi.py         Kalshi public API
@@ -158,18 +194,20 @@ velocity/
 | `VelocityEngine.step` and `VelocityEngine.run` | Implemented |
 | State persistence (JSON) | Implemented |
 | CLI (`python -m velocity`) | Implemented |
+| Five isolated paper profiles | Implemented |
+| Shared-scan runner and scoreboard | Implemented |
 
 ## Running the Paper Soak
 
 ```bash
 pip install httpx
-python -m velocity run --once
-python -m velocity run --paper
-python -m velocity status
-python -m velocity history
+python -m velocity run --once --profile all
+python -m velocity run --paper --profile all
+python -m velocity scoreboard
+python -m velocity status --profile every15
 ```
 
-`--once` pulls public Polymarket and Kalshi sports books, prints the ranked shortlist, and paper-buys the top name when one qualifies and the book is flat. `--paper` repeats that every 30 seconds. State lands in `~/.velocity/` (`paper_state.json`, `trades.log`, `daily_summary.json`). A restart reloads cash, the open position, and the sizer. One position at a time: a second cycle will not stack another trade on top.
+`--once --profile all` pulls public Polymarket and Kalshi sports books once, prints the ranked shortlist, and lets each profile paper-trade from that scan. `--paper --profile all` repeats that every 30 seconds. Each wallet lands in `~/.velocity/<profile>/`. A restart reloads that profile's cash, open positions, and sizer. `every15` still will not stack a second trade inside the same 15-minute budget.
 
 The book is long-only. It buys the outcome whose recent public prints are rising (the other side of a two-outcome market when the first outcome is falling). Velocity is the price change per minute over the last 5 minutes of public prints, or 15 minutes when the 5-minute tape is flat. Hit probability and expected swing return are paper heuristics from that speed and the adaptive window. They are not the payoff of holding to resolution. The scanner, sizer, and exit rules are unchanged.
 
@@ -178,7 +216,8 @@ The book is long-only. It buys the outcome whose recent public prints are rising
 - Polling only. There is no WebSocket, so reaction time includes the poll interval plus however old the latest public print is.
 - ESPN is used to mark a candidate live when a team name matches a game in progress. Score changes do not yet adjust the signal.
 - Kalshi's `close_time` is a settlement buffer that can sit days after the game. The feed uses the game date in the ticker instead, and only keeps games whose ticker date is today. The scanner still drops anything more than 24 hours from that estimated end.
-- One open paper position. A market that leaves the feed is sold at the last print when its window ends, so a vanished quote does not block the next entry.
+- `every15`, `sniper`, `halfwallet`, and `fade` hold one position. `five30` holds up to five. A market that leaves the feed is closed at the last print when its hold ends, so a vanished quote does not block the next entry.
+- `fade` shorts are paper inventory inside this process. They are not orders on a venue.
 - No live order path. `py-clob-client`, `eth_account`, `web3`, and `kalshi_python` are not imported.
 
 ## Tests

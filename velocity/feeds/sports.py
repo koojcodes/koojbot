@@ -55,6 +55,9 @@ class ExtendedLiveEvent:
 
     def to_live_event(self) -> LiveEvent:
         """Convert to base LiveEvent model."""
+        started = None
+        if self.start_time is not None:
+            started = self.start_time.timestamp()
         return LiveEvent(
             event_id=self.event_id,
             sport=self.sport,
@@ -62,6 +65,9 @@ class ExtendedLiveEvent:
             is_live=self.is_live,
             home=self.home,
             away=self.away,
+            home_score=self.home_score,
+            away_score=self.away_score,
+            start_time=started,
         )
 
 

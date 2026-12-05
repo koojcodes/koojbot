@@ -29,8 +29,10 @@ from velocity.persistence.store import (
     save_daily_summary,
     save_state,
 )
+from velocity.profiles import ProfileSpec, budget_window_start, velocity_config_for
 from velocity.scanner.rank import RankedMarket, rank_markets
 from velocity.signals.exits import choose_exit
+from velocity.signals.fade import detect_overreaction
 from velocity.sizing.adaptive import AdaptiveSizer, ClosedTradeRecord
 
 _NAME_STOP = {
@@ -104,6 +106,19 @@ class CycleResult:
     errors: List[str]
     ranked: Tuple[RankedMarket, ...] = ()
     rejections: Dict[str, int] = field(default_factory=dict)
+    note: str = ""
+
+
+@dataclass
+class Observation:
+    """One shared read of the books and the sports tape.
+
+    Profiles decide from this. They do not fetch it again.
+    """
+
+    candidates: List[MarketCandidate] = field(default_factory=list)
+    events: List[LiveEvent] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -122,6 +137,8 @@ class OpenTrade:
     signal_ts: float
     price_history: List[PricePoint]
     decision_latency_ms: Optional[float] = None
+    fade_anchor: Optional[float] = None
+    fade_extreme: Optional[float] = None
 
 
 class VelocityEngine:
@@ -131,16 +148,26 @@ class VelocityEngine:
         self,
         config: Optional[VelocityConfig] = None,
         state_dir: Optional[Path] = None,
+        profile: Optional[ProfileSpec] = None,
     ) -> None:
+        if profile is not None and config is None:
+            config = velocity_config_for(profile)
         self.config = config if config is not None else VelocityConfig()
         if self.config.paper_only is not True:
             raise ValueError("velocity engine is paper-only")
+        if profile is not None and profile.paper_only is not True:
+            raise ValueError("velocity engine is paper-only")
 
+        self.profile = profile
         self._state_dir = state_dir
         self._state: Optional[PaperState] = None
         self._sizer: Optional[AdaptiveSizer] = None
         self._broker: Optional[PaperBroker] = None
         self._open_trades: Dict[str, OpenTrade] = {}
+        self._tapes: Dict[str, List[PricePoint]] = {}
+        self._event_state: Dict[str, Dict[str, object]] = {}
+        self._fresh_names: List[str] = []
+        self._cycle_note = ""
 
         self._polymarket_feed = None
         self._kalshi_feed = None
@@ -187,6 +214,7 @@ class VelocityEngine:
                 cost=pos.cost,
                 avg_price=pos.avg_price,
                 opened_at=opened,
+                side=pos.side or "long",
             )
             self._open_trades[market_id] = OpenTrade(
                 market_id=market_id,
@@ -196,10 +224,12 @@ class VelocityEngine:
                 cost=pos.cost,
                 entry_price=pos.avg_price,
                 opened_at=opened,
-                window_seconds=self.config.window.base_seconds,
+                window_seconds=self._restored_hold(),
                 signal_ts=opened.timestamp(),
                 price_history=[],
-                side="long",
+                side=pos.side or "long",
+                fade_anchor=pos.fade_anchor,
+                fade_extreme=pos.fade_extreme,
             )
 
     def _save_state(self) -> None:
@@ -215,6 +245,8 @@ class VelocityEngine:
         self._state.halved_at_200 = self._sizer._halved_at_200
         self._state.closed_count = len(self._sizer._trades)
         self._state.net_pnls = self._sizer.nets()
+        if self.profile is not None:
+            self._state.profile = self.profile.name
         if self._broker is not None:
             self._state.cash = self._broker.cash
 
@@ -227,6 +259,9 @@ class VelocityEngine:
                 cost=t.cost,
                 avg_price=t.entry_price,
                 opened_at=t.opened_at.isoformat(),
+                side=t.side,
+                fade_anchor=t.fade_anchor,
+                fade_extreme=t.fade_extreme,
             )
             for mid, t in self._open_trades.items()
         }
@@ -287,20 +322,22 @@ class VelocityEngine:
 
         return candidates, errors
 
-    async def _mark_live(
-        self,
-        candidates: Sequence[MarketCandidate],
-        now: datetime,
-        errors: List[str],
-    ) -> List[MarketCandidate]:
-        """Flag candidates whose title matches a game ESPN currently lists as live."""
-        if self._sports_feed is None or not candidates:
-            return list(candidates)
+    async def _fetch_events(self, now: datetime, errors: List[str]) -> List[LiveEvent]:
+        """Read live games once. An empty feed is not an error."""
+        if self._sports_feed is None:
+            return []
         try:
-            events = await self._sports_feed.live_events(now)
+            return list(await self._sports_feed.live_events(now))
         except Exception as exc:
             errors.append("Sports fetch error: %s" % exc)
-            return list(candidates)
+            return []
+
+    def _apply_live_marks(
+        self,
+        candidates: Sequence[MarketCandidate],
+        events: Sequence[LiveEvent],
+    ) -> List[MarketCandidate]:
+        """Flag candidates whose title matches a game currently listed as live."""
         names = _live_names(events)
         if not names:
             return list(candidates)
@@ -312,6 +349,14 @@ class VelocityEngine:
             else:
                 marked.append(candidate)
         return marked
+
+    async def gather(self, now: datetime, errors: Optional[List[str]] = None) -> Observation:
+        """Fetch books and games once so several profiles can share them."""
+        found: List[str] = list(errors or [])
+        candidates, fetch_errors = await self._fetch_candidates(now)
+        found.extend(fetch_errors)
+        events = await self._fetch_events(now, found)
+        return Observation(candidates=candidates, events=events, errors=found)
 
     def _check_day_rollover(self, now: datetime) -> None:
         """Handle day rollover for daily halt and summary."""
@@ -356,21 +401,27 @@ class VelocityEngine:
                 if last_price <= 0.0:
                     continue
                 quote = _quote_for_missing_market(trade, last_price)
-                result = self._broker.sell(market_id, quote.book, ts=now)
+                if trade.side == "short":
+                    result = self._broker.cover(market_id, quote.book, ts=now)
+                else:
+                    result = self._broker.sell(market_id, quote.book, ts=now)
                 if result.accepted and result.fill is not None:
                     self._book_close(trade, result.fill, "window_end", now)
                     closed_ids.append(market_id)
                 continue
 
-            trade.price_history.append(
-                PricePoint(ts=now_ts, price=candidate.book.best_bid or 0)
-            )
+            mark = _exit_price(trade, candidate)
+            trade.price_history.append(PricePoint(ts=now_ts, price=mark))
 
             try:
                 unrealized = self._broker.unrealized(market_id, candidate.book)
             except (KeyError, ValueError):
                 continue
 
+            use_reversal = True if self.profile is None else self.profile.use_reversal_exit
+            fade_fraction = None
+            if self.profile is not None and trade.fade_anchor is not None:
+                fade_fraction = self.profile.fade_retrace_fraction
             exit_reason = choose_exit(
                 now=now_ts,
                 entered_at=trade.opened_at.timestamp(),
@@ -381,12 +432,19 @@ class VelocityEngine:
                 prices=trade.price_history,
                 side=trade.side,
                 retrace_threshold=self.config.window.retrace_threshold,
+                use_reversal=use_reversal,
+                fade_anchor=trade.fade_anchor,
+                fade_extreme=trade.fade_extreme,
+                fade_fraction=fade_fraction,
             )
 
             if exit_reason is None:
                 continue
 
-            result = self._broker.sell(market_id, candidate.book, ts=now)
+            if trade.side == "short":
+                result = self._broker.cover(market_id, candidate.book, ts=now)
+            else:
+                result = self._broker.sell(market_id, candidate.book, ts=now)
             if not result.accepted or result.fill is None:
                 continue
 
@@ -433,6 +491,8 @@ class VelocityEngine:
         """Try to open a new trade from ranked candidates."""
         if self._broker is None or self._sizer is None:
             return None
+        if self.profile is not None:
+            return await self._open_for_profile(now, ranked)
 
         if self._open_trades:
             return None
@@ -487,23 +547,40 @@ class VelocityEngine:
 
         return None
 
-    async def step(self, now: Optional[datetime] = None) -> CycleResult:
-        """Run one cycle of the trading loop."""
+    async def step(
+        self,
+        now: Optional[datetime] = None,
+        observation: Optional[Observation] = None,
+    ) -> CycleResult:
+        """Run one cycle of the trading loop.
+
+        Pass ``observation`` to reuse a scan another profile already fetched.
+        """
         if now is None:
             now = datetime.now(timezone.utc)
 
         self._init_state()
+        self._cycle_note = ""
         errors: List[str] = []
 
-        if self._polymarket_feed is None and self._kalshi_feed is None:
-            feed_errors = await self._init_feeds()
-            errors.extend(feed_errors)
+        if observation is None:
+            if self._polymarket_feed is None and self._kalshi_feed is None:
+                feed_errors = await self._init_feeds()
+                errors.extend(feed_errors)
+            self._check_day_rollover(now)
+            gathered = await self.gather(now, errors)
+            candidates = gathered.candidates
+            events = gathered.events
+            errors = gathered.errors
+        else:
+            self._check_day_rollover(now)
+            candidates = list(observation.candidates)
+            events = list(observation.events)
+            errors.extend(observation.errors)
 
-        self._check_day_rollover(now)
-
-        candidates, fetch_errors = await self._fetch_candidates(now)
-        errors.extend(fetch_errors)
-        candidates = await self._mark_live(candidates, now, errors)
+        self._remember_events(events, now)
+        candidates = self._apply_live_marks(candidates, events)
+        self._record_tape(candidates, now)
 
         closed_ids = await self._check_exits(now, candidates)
 
@@ -524,6 +601,7 @@ class VelocityEngine:
             errors=errors,
             ranked=scan_result.selected,
             rejections=rejections,
+            note=self._cycle_note,
         )
 
     async def run(
@@ -548,8 +626,9 @@ class VelocityEngine:
                 result = await self.step()
                 cycle += 1
 
+                label = self.profile.name if self.profile is not None else "velocity"
                 status = (
-                    f"[{result.timestamp.strftime('%H:%M:%S')}] "
+                    f"[{result.timestamp.strftime('%H:%M:%S')}] {label} "
                     f"Candidates: {result.candidates_found} -> {result.candidates_qualified} qualified"
                 )
                 if result.ranked:
@@ -562,6 +641,8 @@ class VelocityEngine:
                     status += " | Opened: %s" % result.trade_opened
                 if result.trades_closed:
                     status += f" | Closed: {', '.join(result.trades_closed)}"
+                if result.note and not result.trade_opened:
+                    status += " | %s" % result.note
                 if self._sizer:
                     status += f" | Bankroll: ${self._sizer.bankroll:.2f}"
 
@@ -589,6 +670,7 @@ class VelocityEngine:
             return {}
 
         return {
+            "profile": self.profile.name if self.profile is not None else "",
             "bankroll": self._sizer.bankroll,
             "cash": self._broker.cash if self._broker is not None else self._state.cash,
             "peak": self._sizer.peak,
@@ -599,3 +681,376 @@ class VelocityEngine:
             "current_day": self._state.current_day,
             "expectancy": self._sizer.expectancy(),
         }
+
+    def _restored_hold(self) -> float:
+        if self.profile is not None and self.profile.hold_seconds is not None:
+            return self.profile.hold_seconds
+        return self.config.window.base_seconds
+
+    def _record_tape(self, candidates: Sequence[MarketCandidate], now: datetime) -> None:
+        """Keep a short price tape so fade can see a move across cycles."""
+        now_ts = now.timestamp()
+        horizon = 30.0 * 60.0
+        if self.profile is not None:
+            horizon = max(horizon, self.profile.fade_lookback_seconds, self.profile.budget_seconds)
+        for candidate in candidates:
+            price = _tape_price(candidate)
+            if price is None or price <= 0.0:
+                continue
+            tape = self._tapes.setdefault(candidate.market_id, [])
+            tape.append(PricePoint(ts=now_ts, price=price))
+            cutoff = now_ts - horizon
+            if len(tape) > 200:
+                self._tapes[candidate.market_id] = [
+                    point for point in tape if point.ts >= cutoff
+                ]
+
+    def _remember_events(self, events: Sequence[LiveEvent], now: datetime) -> None:
+        """Remember score changes so sniper can require a fresh live event."""
+        if self.profile is None or not self.profile.sniper:
+            self._fresh_names = []
+            return
+        now_ts = now.timestamp()
+        horizon = self.profile.fresh_event_seconds
+        fresh: List[str] = []
+        for event in events:
+            if not event.is_live:
+                continue
+            score = (event.home_score, event.away_score)
+            previous = self._event_state.get(event.event_id)
+            changed_at = None
+            if previous is not None:
+                changed_at = previous.get("changed_at")
+                prior_score = previous.get("score")
+                if (
+                    score != prior_score
+                    and score != (None, None)
+                    and prior_score != (None, None)
+                ):
+                    changed_at = now_ts
+            self._event_state[event.event_id] = {"score": score, "changed_at": changed_at}
+            names = _event_names(event)
+            if changed_at is not None and 0.0 <= now_ts - float(changed_at) <= horizon:
+                fresh.extend(names)
+            if (
+                event.start_time is not None
+                and 0.0 <= now_ts - event.start_time <= horizon
+            ):
+                fresh.extend(names)
+        self._fresh_names = fresh
+
+    def _roll_budget(self, now: datetime) -> None:
+        spec = self.profile
+        state = self._state
+        if spec is None or state is None:
+            return
+        start = budget_window_start(now.timestamp(), spec.budget_seconds)
+        if state.budget_window_start != start:
+            state.budget_window_start = start
+            state.entries_this_window = 0
+            state.watched_market_id = ""
+            state.watched_score = 0.0
+
+    async def _open_for_profile(
+        self,
+        now: datetime,
+        ranked: Sequence[RankedMarket],
+    ) -> Optional[str]:
+        spec = self.profile
+        state = self._state
+        sizer = self._sizer
+        if spec is None or state is None or sizer is None:
+            return None
+        self._roll_budget(now)
+        decision = sizer.decide()
+        if not decision.allowed:
+            self._cycle_note = decision.reason
+            return None
+        if state.entries_this_window >= spec.max_entries:
+            self._cycle_note = "window budget used"
+            return None
+        if len(self._open_trades) >= spec.max_open:
+            self._cycle_note = "max open"
+            return None
+
+        if spec.fade:
+            opened = await self._open_fade(now, ranked)
+            return opened
+
+        chosen = self._select_momentum(now, ranked)
+        if chosen is None:
+            return None
+        return await self._open_long(now, chosen)
+
+    def _select_momentum(
+        self,
+        now: datetime,
+        ranked: Sequence[RankedMarket],
+    ) -> Optional[RankedMarket]:
+        spec = self.profile
+        state = self._state
+        if spec is None or state is None:
+            return None
+        qualified = [
+            item
+            for item in ranked
+            if item.sweet_spot + 1e-12 >= spec.min_score
+            and item.candidate.market_id not in self._open_trades
+        ]
+        if spec.sniper:
+            return self._select_sniper(ranked)
+        if spec.defer_for_best:
+            return self._select_deferred(now, qualified)
+        if not qualified:
+            self._cycle_note = "nothing qualified"
+            return None
+        if spec.top_only:
+            top = ranked[0] if ranked else None
+            if top is None or top.candidate.market_id in self._open_trades:
+                self._cycle_note = "top name unavailable"
+                return None
+            if top.sweet_spot + 1e-12 < spec.min_score:
+                self._cycle_note = "below min score"
+                return None
+            return top
+        return qualified[0]
+
+    def _select_sniper(self, ranked: Sequence[RankedMarket]) -> Optional[RankedMarket]:
+        spec = self.profile
+        if spec is None:
+            return None
+        if not ranked:
+            self._cycle_note = "nothing qualified"
+            return None
+        top = ranked[0]
+        if top.candidate.market_id in self._open_trades:
+            self._cycle_note = "top name unavailable"
+            return None
+        if top.sweet_spot + 1e-12 < spec.sniper_score:
+            self._cycle_note = "below sniper score"
+            return None
+        if not self._sniper_trigger(top.candidate):
+            self._cycle_note = "no fresh trigger"
+            return None
+        return top
+
+    def _sniper_trigger(self, candidate: MarketCandidate) -> bool:
+        spec = self.profile
+        if spec is None:
+            return False
+        if abs(candidate.price_velocity) >= spec.sharp_velocity:
+            return True
+        if not self._fresh_names:
+            return False
+        text = candidate.title.lower()
+        return any(name in text for name in self._fresh_names)
+
+    def _select_deferred(
+        self,
+        now: datetime,
+        qualified: Sequence[RankedMarket],
+    ) -> Optional[RankedMarket]:
+        spec = self.profile
+        state = self._state
+        if spec is None or state is None:
+            return None
+        if qualified:
+            top = qualified[0]
+            if top.sweet_spot >= state.watched_score:
+                state.watched_market_id = top.candidate.market_id
+                state.watched_score = top.sweet_spot
+        window_end = state.budget_window_start + spec.budget_seconds
+        in_tail = now.timestamp() >= window_end - spec.commit_tail_seconds
+        standout = bool(qualified) and qualified[0].sweet_spot + 1e-12 >= spec.immediate_score
+        if not in_tail and not standout:
+            if state.watched_market_id:
+                self._cycle_note = "watching %.3f" % state.watched_score
+            else:
+                self._cycle_note = "watching"
+            return None
+        if state.watched_market_id:
+            for item in qualified:
+                if item.candidate.market_id == state.watched_market_id:
+                    return item
+        if qualified:
+            return qualified[0]
+        self._cycle_note = "nothing qualified"
+        return None
+
+    def _order_budget(self, size_up: float) -> Optional[float]:
+        spec = self.profile
+        broker = self._broker
+        sizer = self._sizer
+        if spec is None or broker is None or sizer is None:
+            return None
+        decision = sizer.decide()
+        if not decision.allowed or broker.cash <= 0.0:
+            self._cycle_note = decision.reason
+            return None
+        if spec.sizing_mode == "wallet_fraction":
+            if sizer._in_drawdown():
+                raw = float(self.config.sizing.base_size)
+                self._cycle_note = "drawdown brake"
+            else:
+                raw = broker.cash * spec.wallet_fraction
+        else:
+            factor = size_up if size_up > 0.0 and not sizer._in_drawdown() else 1.0
+            raw = decision.size * factor
+        cap = broker.cash * broker.max_position_pct
+        budget = min(raw, cap)
+        if budget <= 0.0 or budget >= broker.cash:
+            self._cycle_note = "no budget"
+            return None
+        return budget
+
+    async def _open_long(self, now: datetime, ranked: RankedMarket) -> Optional[str]:
+        spec = self.profile
+        if spec is None or self._broker is None:
+            return None
+        candidate = ranked.candidate
+        if candidate.book.best_ask is None or candidate.book.best_ask <= 0.0:
+            self._cycle_note = "no ask"
+            return None
+        budget = self._order_budget(spec.size_up_factor if spec.sniper else 1.0)
+        if budget is None:
+            return None
+        result = self._broker.buy(candidate.market_id, budget, candidate.book, ts=now)
+        if not result.accepted or result.fill is None:
+            self._cycle_note = result.reason
+            return None
+        self._remember_open(now, candidate, result.fill, "long", None, None)
+        return candidate.market_id
+
+    async def _open_fade(
+        self,
+        now: datetime,
+        ranked: Sequence[RankedMarket],
+    ) -> Optional[str]:
+        spec = self.profile
+        if spec is None:
+            return None
+        best_move = 0.0
+        best: Optional[Tuple[object, RankedMarket]] = None
+        for item in ranked:
+            candidate = item.candidate
+            if candidate.market_id in self._open_trades:
+                continue
+            price = _tape_price(candidate)
+            setup = detect_overreaction(
+                self._tapes.get(candidate.market_id, []),
+                now.timestamp(),
+                spec.fade_lookback_seconds,
+                spec.fade_move,
+                candidate.price_velocity,
+                price,
+            )
+            if setup is None:
+                continue
+            if best is None or abs(setup.move) > best_move:
+                best = (setup, item)
+                best_move = abs(setup.move)
+        if best is None:
+            self._cycle_note = "no overreaction"
+            return None
+        setup, item = best
+        candidate = item.candidate
+        budget = self._order_budget(1.0)
+        if budget is None:
+            return None
+        if setup.side == "short":
+            if candidate.book.best_bid is None or candidate.book.best_bid <= 0.0:
+                self._cycle_note = "no bid"
+                return None
+            result = self._broker.open_short(
+                candidate.market_id, budget, candidate.book, ts=now
+            )
+        else:
+            if candidate.book.best_ask is None or candidate.book.best_ask <= 0.0:
+                self._cycle_note = "no ask"
+                return None
+            result = self._broker.buy(candidate.market_id, budget, candidate.book, ts=now)
+        if not result.accepted or result.fill is None:
+            self._cycle_note = result.reason
+            return None
+        self._remember_open(
+            now,
+            candidate,
+            result.fill,
+            setup.side,
+            setup.anchor,
+            setup.extreme,
+        )
+        return candidate.market_id
+
+    def _remember_open(
+        self,
+        now: datetime,
+        candidate: MarketCandidate,
+        fill: Fill,
+        side: str,
+        fade_anchor: Optional[float],
+        fade_extreme: Optional[float],
+    ) -> None:
+        if self._state is None:
+            return
+        if side == "short":
+            cost = fill.notional - fill.fees
+            first_price = candidate.book.best_ask or fill.price
+        else:
+            cost = fill.notional + fill.fees
+            # Mark the tape on the bid. Seeding it with the ask we paid makes
+            # the spread look like a reversal on the next cycle.
+            first_price = candidate.book.best_bid or fill.price
+        self._open_trades[candidate.market_id] = OpenTrade(
+            market_id=candidate.market_id,
+            venue=candidate.venue,
+            title=candidate.title,
+            side=side,
+            shares=fill.shares,
+            cost=cost,
+            entry_price=fill.price,
+            opened_at=now,
+            window_seconds=self._hold_for(candidate),
+            signal_ts=now.timestamp(),
+            price_history=[PricePoint(ts=now.timestamp(), price=first_price)],
+            decision_latency_ms=_latency_ms(candidate, now),
+            fade_anchor=fade_anchor,
+            fade_extreme=fade_extreme,
+        )
+        self._state.entries_this_window += 1
+        self._cycle_note = "opened"
+
+    def _hold_for(self, candidate: MarketCandidate) -> float:
+        if self.profile is not None and self.profile.hold_seconds is not None:
+            return self.profile.hold_seconds
+        return adaptive_window_seconds(
+            candidate.is_live,
+            candidate.price_velocity,
+            self.config.window,
+        )
+
+
+def _exit_price(trade: OpenTrade, candidate: MarketCandidate) -> float:
+    """Price a close would pay: the bid for a long, the ask for a short."""
+    if trade.side == "short":
+        return candidate.book.best_ask or 0.0
+    return candidate.book.best_bid or 0.0
+
+
+def _tape_price(candidate: MarketCandidate) -> Optional[float]:
+    book = candidate.book
+    if book.best_bid is not None and book.best_bid > 0.0:
+        return book.best_bid
+    if book.best_ask is not None and book.best_ask > 0.0:
+        return book.best_ask
+    return None
+
+
+def _event_names(event: LiveEvent) -> List[str]:
+    return _live_names((event,))
+
+
+def _latency_ms(candidate: MarketCandidate, now: datetime) -> Optional[float]:
+    if candidate.move_at is None:
+        return None
+    return max(0.0, (now.timestamp() - candidate.move_at) * 1000.0)
