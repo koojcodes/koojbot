@@ -5,6 +5,8 @@ from __future__ import annotations
 import unittest
 
 from velocity.models import PricePoint
+from velocity.profiles import EVERY15
+from velocity.signals.conviction import entry_block_reason, momentum_confirmed
 from velocity.signals.exits import choose_exit, hard_stop_triggered
 from velocity.signals.momentum import read_momentum, retrace_triggered
 
@@ -30,6 +32,54 @@ class MomentumTests(unittest.TestCase):
         read = read_momentum(_points((0.0, 0.40)), 0.0, 60.0, 0.01)
         self.assertFalse(read.ready)
         self.assertEqual(read.direction, 0)
+
+
+class ConvictionMomentumTests(unittest.TestCase):
+    def test_one_tick_and_a_flat_tape_are_not_confirmed(self) -> None:
+        one = _points((0.0, 0.50), (60.0, 0.56))
+        self.assertFalse(
+            momentum_confirmed(one, 60.0, 180.0, 0.03, 3, 60.0)
+        )
+        jumped = _points((0.0, 0.50), (30.0, 0.501), (60.0, 0.56))
+        self.assertFalse(
+            momentum_confirmed(jumped, 60.0, 180.0, 0.03, 3, 60.0)
+        )
+        flat = _points((0.0, 0.50), (30.0, 0.50), (60.0, 0.50))
+        self.assertFalse(
+            momentum_confirmed(flat, 60.0, 180.0, 0.03, 3, 60.0)
+        )
+
+    def test_a_rise_that_holds_the_high_is_confirmed(self) -> None:
+        rise = _points((0.0, 0.50), (30.0, 0.53), (60.0, 0.56))
+        self.assertTrue(
+            momentum_confirmed(rise, 60.0, 180.0, 0.03, 3, 60.0)
+        )
+        faded = _points((0.0, 0.50), (30.0, 0.56), (60.0, 0.53))
+        self.assertFalse(
+            momentum_confirmed(faded, 60.0, 180.0, 0.03, 3, 60.0)
+        )
+
+    def test_extreme_price_is_blocked_before_the_tape_matters(self) -> None:
+        from velocity.models import MarketCandidate, TopOfBook
+
+        favorite = MarketCandidate(
+            market_id="fav",
+            venue="polymarket",
+            title="Under",
+            category="sports",
+            bid_depth_dollars=5_000.0,
+            ask_depth_dollars=5_000.0,
+            volume_dollars=20_000.0,
+            price_velocity=0.02,
+            last_update_age_seconds=1.0,
+            seconds_to_resolution=3_600.0,
+            is_live=True,
+            hit_probability=0.62,
+            expected_return=0.12,
+            book=TopOfBook(best_bid=0.91, best_ask=0.93, bid_size=100.0, ask_size=100.0),
+        )
+        reason = entry_block_reason(favorite, 1.0, _points((0.0, 0.91)), 0.0, EVERY15)
+        self.assertEqual(reason, "extreme price")
 
 
 class ReversalTests(unittest.TestCase):

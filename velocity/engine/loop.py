@@ -31,6 +31,7 @@ from velocity.persistence.store import (
 )
 from velocity.profiles import ProfileSpec, budget_window_start, velocity_config_for
 from velocity.scanner.rank import RankedMarket, rank_markets
+from velocity.signals.conviction import entry_block_reason
 from velocity.signals.exits import choose_exit
 from velocity.signals.fade import detect_overreaction
 from velocity.sizing.adaptive import AdaptiveSizer, ClosedTradeRecord
@@ -395,7 +396,10 @@ class VelocityEngine:
         for market_id, trade in list(self._open_trades.items()):
             candidate = candidate_map.get(market_id)
             if candidate is None:
-                if now_ts < trade.opened_at.timestamp() + trade.window_seconds:
+                hold_for = trade.window_seconds
+                if self.profile is not None and self.profile.min_hold_seconds > 0.0:
+                    hold_for = max(hold_for, self.profile.min_hold_seconds)
+                if now_ts < trade.opened_at.timestamp() + hold_for:
                     continue
                 last_price = trade.price_history[-1].price if trade.price_history else trade.entry_price
                 if last_price <= 0.0:
@@ -439,6 +443,11 @@ class VelocityEngine:
             )
 
             if exit_reason is None:
+                continue
+            # A hard stop still fires immediately. Reversal and the time
+            # stop wait out the minimum hold so one noisy print cannot
+            # round-trip the position.
+            if exit_reason != "hard_stop" and self._inside_min_hold(trade, now_ts):
                 continue
 
             if trade.side == "short":
@@ -683,9 +692,20 @@ class VelocityEngine:
         }
 
     def _restored_hold(self) -> float:
+        if (
+            self.profile is not None
+            and self.profile.thesis_hold
+            and self.profile.max_hold_seconds is not None
+        ):
+            return self.profile.max_hold_seconds
         if self.profile is not None and self.profile.hold_seconds is not None:
             return self.profile.hold_seconds
         return self.config.window.base_seconds
+
+    def _inside_min_hold(self, trade: OpenTrade, now_ts: float) -> bool:
+        if self.profile is None or self.profile.min_hold_seconds <= 0.0:
+            return False
+        return now_ts < trade.opened_at.timestamp() + self.profile.min_hold_seconds
 
     def _record_tape(self, candidates: Sequence[MarketCandidate], now: datetime) -> None:
         """Keep a short price tape so fade can see a move across cycles."""
@@ -791,6 +811,8 @@ class VelocityEngine:
         state = self._state
         if spec is None or state is None:
             return None
+        if spec.conviction:
+            return self._select_conviction(now, ranked)
         qualified = [
             item
             for item in ranked
@@ -814,6 +836,43 @@ class VelocityEngine:
                 return None
             return top
         return qualified[0]
+
+    def _select_conviction(
+        self,
+        now: datetime,
+        ranked: Sequence[RankedMarket],
+    ) -> Optional[RankedMarket]:
+        """Best name that clears every conviction gate, or nothing.
+
+        Rank order is the sweet-spot order. A leader that misses the bar
+        is skipped. The window is not filled with that leader, or with
+        anyone else who missed it, just because the clock is running out.
+        """
+        spec = self.profile
+        if spec is None:
+            return None
+        if not ranked:
+            self._cycle_note = "nothing qualified"
+            return None
+        now_ts = now.timestamp()
+        for item in ranked:
+            candidate = item.candidate
+            if candidate.market_id in self._open_trades:
+                continue
+            reason = entry_block_reason(
+                candidate,
+                item.sweet_spot,
+                self._tapes.get(candidate.market_id, []),
+                now_ts,
+                spec,
+            )
+            if reason is None:
+                return item
+            if not self._cycle_note:
+                self._cycle_note = reason
+        if not self._cycle_note:
+            self._cycle_note = "nothing qualified"
+        return None
 
     def _select_sniper(self, ranked: Sequence[RankedMarket]) -> Optional[RankedMarket]:
         spec = self.profile
@@ -1021,6 +1080,15 @@ class VelocityEngine:
         self._cycle_note = "opened"
 
     def _hold_for(self, candidate: MarketCandidate) -> float:
+        # Thesis hold keeps the position until it reverses, the hard stop
+        # hits, or the hard max elapses. The adaptive window is not a
+        # force-flatten while the trade is still intact.
+        if (
+            self.profile is not None
+            and self.profile.thesis_hold
+            and self.profile.max_hold_seconds is not None
+        ):
+            return self.profile.max_hold_seconds
         if self.profile is not None and self.profile.hold_seconds is not None:
             return self.profile.hold_seconds
         return adaptive_window_seconds(
