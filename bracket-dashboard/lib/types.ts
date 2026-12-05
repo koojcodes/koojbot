@@ -17,6 +17,11 @@ export type OpenBet = {
   entry_price: number;
   cost: number;
   mark: number | null;
+  mid_at_entry?: number;
+  fill_entry_price?: number;
+  entry_slippage_cost?: number;
+  entry_fee?: number;
+  depth_source?: string;
 };
 
 export type ClosedTrade = {
@@ -28,7 +33,18 @@ export type ClosedTrade = {
   entry_price: number;
   exit_price: number;
   cost: number;
+  gross_pnl?: number;
+  fees?: number;
   net_pnl: number;
+  mid_at_entry?: number;
+  fill_entry_price?: number;
+  entry_slippage_cost?: number;
+  mid_at_exit?: number;
+  fill_exit_price?: number;
+  exit_slippage_cost?: number;
+  entry_fee?: number;
+  exit_fee?: number;
+  depth_source?: string;
   exit_reason: string;
   exit_ts: string;
 };
@@ -56,6 +72,8 @@ export type Profile = {
   max_drawdown: number;
   max_drawdown_pct: number;
   halted: boolean;
+  total_fees?: number;
+  total_slippage?: number;
   updated_at: string;
   note: string;
   open_positions: OpenBet[];

@@ -123,6 +123,11 @@ function BotCard({ profile, rank }: { profile: Profile; rank: number }) {
         <span className="px-1.5">·</span>
         {profile.trades} {profile.trades === 1 ? "trade" : "trades"}
       </p>
+      <p className="mt-1 text-[13px] text-muted">
+        fees {money(profile.total_fees ?? 0)}
+        <span className="px-1.5">·</span>
+        slip {money(profile.total_slippage ?? 0)}
+      </p>
       {profile.halted ? <p className="mt-2 text-[13px] text-warn">Halted for the day</p> : null}
       {note ? <p className="mt-2 text-[13px] text-muted">{note}</p> : null}
 
@@ -168,6 +173,10 @@ function OpenRow({ bet }: { bet: OpenBet }) {
         <span className="px-1.5">·</span>
         {price(bet.entry_price)}
         {bet.mark != null ? ` → ${price(bet.mark)}` : ""}
+        <span className="px-1.5">·</span>
+        fee {money(bet.entry_fee ?? 0)}
+        <span className="px-1.5">·</span>
+        slip {money(bet.entry_slippage_cost ?? 0)}
       </p>
     </div>
   );
@@ -259,6 +268,10 @@ function TradeRow({ trade }: { trade: ClosedTrade & { profile: string } }) {
           {trade.side.toUpperCase()}
           <span className="px-1.5">·</span>
           {trade.exit_reason}
+          <span className="px-1.5">·</span>
+          fees {money(trade.fees ?? 0)}
+          <span className="px-1.5">·</span>
+          slip {money((trade.entry_slippage_cost ?? 0) + (trade.exit_slippage_cost ?? 0))}
         </p>
       </div>
       <p className={`shrink-0 text-[15px] font-medium tabular-nums ${up ? "text-up" : "text-down"}`}>
