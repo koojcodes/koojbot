@@ -6,6 +6,7 @@ HTTP is mocked. These tests do not open sockets.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import tempfile
@@ -20,7 +21,7 @@ from velocity.considering import CONSIDERING_LIMIT, derive_sport
 from velocity.engine.loop import Observation, VelocityEngine
 from velocity.models import LiveEvent, MarketCandidate, TopOfBook
 from velocity.persistence.store import TradeRecord
-from velocity.profiles import EVERY15, FADE, FIVE30, SNIPER, load_profile, velocity_config_for
+from velocity.profiles import EVERY15 as _REAL_EVERY15, FADE, FIVE30, SNIPER, load_profile, velocity_config_for
 from velocity.publish import build_scoreboard, publish_cycle, upload_scoreboard
 
 
@@ -57,6 +58,18 @@ def _candidate(
         expected_return=expected,
         book=TopOfBook(best_bid=bid, best_ask=ask, bid_size=500.0, ask_size=500.0),
     )
+
+
+# These fixtures exercise the scoreboard, not the conviction gate, so they use
+# every15's windows and caps with the conviction filters switched off.
+EVERY15 = dataclasses.replace(
+    _REAL_EVERY15,
+    conviction=False,
+    min_score=0.0,
+    min_hold_seconds=0.0,
+    max_hold_seconds=None,
+    thesis_hold=False,
+)
 
 
 def _engine(root: Path, spec) -> VelocityEngine:
@@ -441,12 +454,14 @@ class PublishTests(unittest.TestCase):
             engines[0]._sports_feed = _Sports()
             with patch("velocity.publish.publish_cycle") as mocked:
                 results = asyncio.run(run_cycle(engines, _when(900, 40)))
-            self.assertEqual(results[0].trade_opened, "shared")
+            # every15 now sits out a thin, unproven tape; the point here is
+            # that one publish follows the decisions of every wallet.
+            self.assertIsNone(results[0].trade_opened)
             self.assertIsNone(results[1].trade_opened)
             self.assertEqual(mocked.call_count, 1)
             args = mocked.call_args[0]
             self.assertIs(args[0], engines)
-            self.assertEqual(args[2][0].trade_opened, "shared")
+            self.assertEqual(list(args[2]), list(results))
 
 
 if __name__ == "__main__":
