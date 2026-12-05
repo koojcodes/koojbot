@@ -45,6 +45,8 @@ class MarketCandidate:
     hit_probability: float
     expected_return: float
     book: TopOfBook
+    # Unix seconds of the print that completed the move. None when unknown.
+    move_at: Optional[float] = None
 
 
 @dataclass(frozen=True)
