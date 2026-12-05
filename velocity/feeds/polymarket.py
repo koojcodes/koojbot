@@ -24,7 +24,7 @@ except ImportError:
 from velocity.feeds.base import FeedNotWired
 from velocity.feeds.http import get_json
 from velocity.feeds.quotes import swing_estimates, velocity_from_points
-from velocity.models import MarketCandidate, TopOfBook
+from velocity.models import BookLevel, MarketCandidate, TopOfBook
 
 GAMMA_API_URL = "https://gamma-api.polymarket.com"
 CLOB_API_URL = "https://clob.polymarket.com"
@@ -133,6 +133,34 @@ def parse_orderbook(data: Dict[str, Any]) -> Tuple[float, float, float, float]:
 _parse_orderbook = parse_orderbook
 
 
+def orderbook_levels(
+    data: Dict[str, Any],
+) -> Tuple[Tuple[Tuple[float, float], ...], Tuple[Tuple[float, float], ...]]:
+    """Bids highest-first and asks lowest-first, as ``(price, size)`` pairs.
+
+    The return is a 2-tuple ``(bids, asks)``. Empty input yields two empty
+    tuples. Levels with a non-positive size or a price outside ``(0, 1)``
+    are dropped.
+    """
+    return _levels(data.get("bids"), highest_first=True), _levels(
+        data.get("asks"), highest_first=False
+    )
+
+
+def _levels(raw: Any, highest_first: bool) -> Tuple[Tuple[float, float], ...]:
+    found: List[Tuple[float, float]] = []
+    for level in raw or []:
+        if not isinstance(level, dict):
+            continue
+        price = _as_float(level.get("price"))
+        size = _as_float(level.get("size"))
+        if price is None or size is None or size <= 0.0 or price <= 0.0 or price >= 1.0:
+            continue
+        found.append((price, size))
+    found.sort(key=lambda item: item[0], reverse=highest_first)
+    return tuple(found)
+
+
 def _parse_gamma_market(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Parse one Gamma market dict, including JSON-string fields.
 
@@ -184,6 +212,8 @@ class _Pending:
     seconds_to_resolution: Optional[float]
     move_at: Optional[float]
     fetch_book: bool = True
+    bids: Tuple[Tuple[float, float], ...] = ()
+    asks: Tuple[Tuple[float, float], ...] = ()
 
 
 def _complement(bid: float, ask: float) -> Tuple[float, float]:
@@ -282,10 +312,6 @@ def _to_candidate(pending: _Pending) -> MarketCandidate:
     depth = max(pending.liquidity, 0.0) / 2.0
     bid_size = pending.bid_size
     ask_size = pending.ask_size
-    if ask_size <= 0.0 and pending.ask > 0.0:
-        ask_size = max(1.0, depth / pending.ask)
-    if bid_size <= 0.0 and pending.bid > 0.0:
-        bid_size = max(1.0, depth / pending.bid)
     return MarketCandidate(
         market_id=pending.market_id,
         venue="polymarket",
@@ -305,6 +331,8 @@ def _to_candidate(pending: _Pending) -> MarketCandidate:
             best_ask=pending.ask,
             bid_size=bid_size,
             ask_size=ask_size,
+            bids=tuple(BookLevel(price, size) for price, size in pending.bids),
+            asks=tuple(BookLevel(price, size) for price, size in pending.asks),
         ),
         move_at=pending.move_at,
     )
@@ -407,6 +435,9 @@ class PolymarketMarketFeed:
         if not isinstance(data, dict):
             return
         bid, ask, bid_size, ask_size = parse_orderbook(data)
+        bids, asks = orderbook_levels(data)
+        pending.bids = bids
+        pending.asks = asks
         if bid > 0.0:
             pending.bid = bid
             pending.bid_size = bid_size

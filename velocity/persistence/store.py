@@ -40,6 +40,16 @@ class TradeRecord:
     exit_ts: str
     exit_reason: str
     decision_latency_ms: Optional[float] = None
+    # Missing keys on an older state file stay at 0. Prices are the fill.
+    mid_at_entry: float = 0.0
+    fill_entry_price: float = 0.0
+    entry_slippage_cost: float = 0.0
+    mid_at_exit: float = 0.0
+    fill_exit_price: float = 0.0
+    exit_slippage_cost: float = 0.0
+    entry_fee: float = 0.0
+    exit_fee: float = 0.0
+    depth_source: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -64,6 +74,11 @@ class OpenPosition:
     side: str = "long"
     fade_anchor: Optional[float] = None
     fade_extreme: Optional[float] = None
+    mid_at_entry: float = 0.0
+    fill_entry_price: float = 0.0
+    entry_slippage_cost: float = 0.0
+    entry_fee: float = 0.0
+    entry_depth_source: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -228,10 +243,12 @@ def append_trade_log(
 
     log_path = state_dir / TRADE_LOG_FILE
     pnl_sign = "+" if trade.net_pnl >= 0 else ""
+    slip = trade.entry_slippage_cost + trade.exit_slippage_cost
     line = (
         f"{trade.exit_ts} | {trade.venue}:{trade.market_id} | "
         f"{trade.side} {trade.shares:.2f} @ {trade.entry_price:.4f} -> "
         f"{trade.exit_price:.4f} | {pnl_sign}${trade.net_pnl:.2f} | "
+        f"fees=${trade.fees:.2f} slip=${slip:.2f} | "
         f"{trade.exit_reason}"
     )
     if trade.decision_latency_ms is not None:

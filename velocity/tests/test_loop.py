@@ -284,7 +284,7 @@ def test_step_closes_on_the_window_and_books_pnl(tmp_path: Path) -> None:
         is_live=True,
         hit_probability=0.62,
         expected_return=0.12,
-        book=TopOfBook(best_bid=0.66, best_ask=0.68, bid_size=500.0, ask_size=500.0),
+        book=TopOfBook(best_bid=0.72, best_ask=0.74, bid_size=500.0, ask_size=500.0),
     )
     engine = VelocityEngine(state_dir=tmp_path)
     engine._polymarket_feed = _FakeMarketFeed([candidate])

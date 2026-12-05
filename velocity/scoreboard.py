@@ -1,8 +1,11 @@
 """Compare the paper profiles on realized results.
 
-P&L is the closed-trade bankroll minus the $50 start. Win rate ignores
-scratches. Expectancy is the mean net of every closed trade. Max drawdown
-is the largest peak-to-trough drop of that realized equity curve.
+P&L, bankroll, and expectancy use ``net_pnl``: cash after fees and after
+the fill price (the book walk or the liquidity penalty). Win rate ignores
+scratches. Max drawdown is the largest peak-to-trough drop of that net
+equity curve. ``total_fees`` and ``total_slippage`` are sums over closed
+trades. Slippage is the dollars given up versus the mid, already inside
+``net_pnl`` via the fill price, and is not subtracted a second time.
 """
 
 from __future__ import annotations
@@ -35,6 +38,8 @@ class ProfileScore:
     open_positions: int
     open_markets: List[str]
     halted: bool
+    total_fees: float = 0.0
+    total_slippage: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -73,15 +78,28 @@ def score_state(name: str, state: Optional[PaperState], start: float = STARTING_
             open_positions=0,
             open_markets=[],
             halted=False,
+            total_fees=0.0,
+            total_slippage=0.0,
         )
     nets = list(state.net_pnls)
+    if not nets and state.trade_history:
+        nets = [trade.net_pnl for trade in state.trade_history]
     wins = sum(1 for net in nets if net > 0.0)
     losses = sum(1 for net in nets if net < 0.0)
     decisive = wins + losses
     win_rate = (wins / float(decisive)) if decisive else None
     expectancy = (sum(nets) / float(len(nets))) if nets else None
     drawdown, drawdown_pct = _drawdown(nets, start)
-    pnl = state.bankroll - start
+    total_fees = sum(trade.fees for trade in state.trade_history)
+    total_slippage = sum(
+        trade.entry_slippage_cost + trade.exit_slippage_cost for trade in state.trade_history
+    )
+    if nets:
+        pnl = sum(nets)
+        bankroll = start + pnl
+    else:
+        bankroll = state.bankroll
+        pnl = bankroll - start
     pnl_pct = (pnl / start) if start else 0.0
     markets = []
     for pos in state.positions.values():
@@ -91,7 +109,7 @@ def score_state(name: str, state: Optional[PaperState], start: float = STARTING_
         markets.append(label)
     return ProfileScore(
         profile=name,
-        bankroll=state.bankroll,
+        bankroll=bankroll,
         pnl=pnl,
         pnl_pct=pnl_pct,
         trades=len(nets) if nets else state.closed_count,
@@ -104,6 +122,8 @@ def score_state(name: str, state: Optional[PaperState], start: float = STARTING_
         open_positions=len(state.positions),
         open_markets=markets,
         halted=state.halted,
+        total_fees=total_fees,
+        total_slippage=total_slippage,
     )
 
 
@@ -137,7 +157,7 @@ def _money(value: Optional[float]) -> str:
 def format_scoreboard(rows: Sequence[ProfileScore]) -> str:
     """Plain-text table sorted the way ``rows`` are already sorted."""
     header = (
-        "%-12s %10s %10s %8s %7s %7s %10s %9s %8s %5s"
+        "%-12s %10s %10s %8s %7s %7s %10s %9s %8s %8s %8s %5s"
         % (
             "profile",
             "bankroll",
@@ -148,13 +168,15 @@ def format_scoreboard(rows: Sequence[ProfileScore]) -> str:
             "expectancy",
             "maxDD$",
             "maxDD%",
+            "fees",
+            "slip",
             "open",
         )
     )
     lines = [header]
     for row in rows:
         lines.append(
-            "%-12s %10.2f %10s %8s %7d %7s %10s %9.2f %8s %5d"
+            "%-12s %10.2f %10s %8s %7d %7s %10s %9.2f %8s %8.2f %8.2f %5d"
             % (
                 row.profile,
                 row.bankroll,
@@ -165,6 +187,8 @@ def format_scoreboard(rows: Sequence[ProfileScore]) -> str:
                 _money(row.expectancy) if row.expectancy is not None else "n/a",
                 row.max_drawdown,
                 _pct(row.max_drawdown_pct),
+                row.total_fees,
+                row.total_slippage,
                 row.open_positions,
             )
         )

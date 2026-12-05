@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -24,7 +24,7 @@ except ImportError:
 from velocity.feeds.base import FeedNotWired
 from velocity.feeds.http import get_json
 from velocity.feeds.quotes import swing_estimates, velocity_from_points
-from velocity.models import MarketCandidate, TopOfBook
+from velocity.models import BookLevel, MarketCandidate, TopOfBook
 
 KALSHI_API_URL = "https://api.elections.kalshi.com/trade-api/v2"
 SPORT_SERIES = ("KXNHLGAME", "KXNFLGAME", "KXNBAGAME", "KXMLBGAME", "KXNCAAFGAME")
@@ -47,6 +47,7 @@ MIN_PRICE = 0.05
 MAX_PRICE = 0.95
 DEFAULT_TIMEOUT = 12.0
 TRADE_LIMIT = 8
+BOOK_LIMIT = 8
 
 
 def _as_float(value: Any) -> Optional[float]:
@@ -200,6 +201,66 @@ def _parse_kalshi_orderbook(
     return yes_bid, yes_ask, bid_depth, ask_depth, bid_size, ask_size
 
 
+def kalshi_book_levels(
+    data: Dict[str, Any],
+) -> Tuple[Tuple[Tuple[float, float], ...], Tuple[Tuple[float, float], ...]]:
+    """Yes bids (highest first) and yes asks implied by no bids (lowest first).
+
+    A no bid at price ``p`` is a yes ask at ``1 - p`` of the same size.
+    Dollar books live under ``orderbook_fp``. Older books use cent prices.
+    """
+    book = data.get("orderbook_fp") or data.get("orderbook") or data
+    if not isinstance(book, dict):
+        return (), ()
+    yes_key = "yes_dollars" if "yes_dollars" in book else "yes"
+    no_key = "no_dollars" if "no_dollars" in book else "no"
+    bids: List[Tuple[float, float]] = []
+    for level in book.get(yes_key) or []:
+        price, size = _level_price_size(level)
+        if 0.0 < price < 1.0 and size > 0.0:
+            bids.append((price, size))
+    asks: List[Tuple[float, float]] = []
+    for level in book.get(no_key) or []:
+        price, size = _level_price_size(level)
+        if not (0.0 < price < 1.0) or size <= 0.0:
+            continue
+        implied = 1.0 - price
+        if 0.0 < implied < 1.0:
+            asks.append((implied, size))
+    bids.sort(key=lambda item: -item[0])
+    asks.sort(key=lambda item: item[0])
+    return tuple(bids), tuple(asks)
+
+
+def _candidate_with_book(
+    candidate: MarketCandidate,
+    bids: Tuple[Tuple[float, float], ...],
+    asks: Tuple[Tuple[float, float], ...],
+) -> MarketCandidate:
+    """Replace the summary quote with the ladder the public book returned."""
+    if not bids and not asks:
+        return candidate
+    best_bid = bids[0][0] if bids else candidate.book.best_bid
+    best_ask = asks[0][0] if asks else candidate.book.best_ask
+    bid_size = bids[0][1] if bids else candidate.book.bid_size
+    ask_size = asks[0][1] if asks else candidate.book.ask_size
+    bid_depth = sum(price * size for price, size in bids)
+    ask_depth = sum(price * size for price, size in asks)
+    return replace(
+        candidate,
+        bid_depth_dollars=bid_depth if bid_depth > 0.0 else candidate.bid_depth_dollars,
+        ask_depth_dollars=ask_depth if ask_depth > 0.0 else candidate.ask_depth_dollars,
+        book=TopOfBook(
+            best_bid=best_bid,
+            best_ask=best_ask,
+            bid_size=bid_size,
+            ask_size=ask_size,
+            bids=tuple(BookLevel(price, size) for price, size in bids),
+            asks=tuple(BookLevel(price, size) for price, size in asks),
+        ),
+    )
+
+
 def _resolution_seconds(market: _RawKalshiMarket, now: datetime) -> Optional[float]:
     """Seconds until the game should be decided.
 
@@ -308,6 +369,20 @@ class KalshiMarketFeed:
                 last_ts = wider_ts
         return velocity, last_ts
 
+    async def _load_book(
+        self,
+        ticker: str,
+    ) -> Tuple[Tuple[Tuple[float, float], ...], Tuple[Tuple[float, float], ...]]:
+        client = await self._client_or_new()
+        async with self._sem:
+            data = await get_json(
+                client,
+                "%s/markets/%s/orderbook" % (KALSHI_API_URL, ticker),
+            )
+        if not isinstance(data, dict):
+            return (), ()
+        return kalshi_book_levels(data)
+
     async def snapshots(
         self,
         now: Optional[datetime] = None,
@@ -379,12 +454,28 @@ class KalshiMarketFeed:
                         best_bid=bid,
                         best_ask=ask,
                         bid_size=market.yes_bid_size,
-                        ask_size=market.yes_ask_size if market.yes_ask_size > 0.0 else 1.0,
+                        ask_size=market.yes_ask_size,
                     ),
                     move_at=move_at,
                 )
             )
-        return candidates
+        book_targets = candidates[:BOOK_LIMIT]
+
+        async def book_for(candidate: MarketCandidate):
+            try:
+                return await self._load_book(candidate.market_id)
+            except Exception:
+                return (), ()
+
+        ladders = await asyncio.gather(*[book_for(item) for item in book_targets])
+        enriched: List[MarketCandidate] = []
+        for index, candidate in enumerate(candidates):
+            if index < len(ladders):
+                bids, asks = ladders[index]
+                enriched.append(_candidate_with_book(candidate, bids, asks))
+            else:
+                enriched.append(candidate)
+        return enriched
 
     async def close(self) -> None:
         if self._client is not None and not self._client.is_closed:

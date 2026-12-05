@@ -55,13 +55,21 @@ class PaperBrokerTests(unittest.TestCase):
         self.assertEqual(refused_sell.reason, "no_bid")
         self.assertIn("game", broker.positions)
 
-    def test_displayed_size_caps_the_buy(self) -> None:
+    def test_thin_displayed_size_pays_a_penalty_instead_of_a_partial(self) -> None:
+        """A $5 buy is not cut down to the 4 shares on the ask.
+
+        Spread is 0.10 and the touch-sized order is 10 shares, so the
+        penalty is 0.10 * (10 / 4) = 0.25 and the fill is 0.75.
+        """
         broker = PaperBroker(cash=50.0)
         book = TopOfBook(best_bid=0.40, best_ask=0.50, bid_size=100.0, ask_size=4.0)
         bought = broker.buy("game", 5.0, book, WHEN)
-        self.assertAlmostEqual(bought.fill.shares, 4.0)
-        self.assertAlmostEqual(bought.fill.notional, 2.0)
-        self.assertAlmostEqual(broker.cash, 48.0)
+        self.assertTrue(bought.accepted)
+        self.assertEqual(bought.fill.depth_source, "penalty")
+        self.assertAlmostEqual(bought.fill.price, 0.75)
+        self.assertAlmostEqual(bought.fill.shares, 5.0 / 0.75)
+        self.assertAlmostEqual(bought.fill.notional + bought.fill.fees, 5.0)
+        self.assertAlmostEqual(broker.cash, 45.0)
 
     def test_fees_come_out_of_the_budget(self) -> None:
         broker = PaperBroker(cash=50.0, fee_rate=0.10)
