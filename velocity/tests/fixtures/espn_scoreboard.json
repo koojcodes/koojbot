@@ -1,0 +1,119 @@
+{
+  "events": [
+    {
+      "id": "401547892",
+      "date": "2026-12-05T20:00:00Z",
+      "status": {
+        "type": {
+          "state": "in"
+        },
+        "period": 3,
+        "displayClock": "7:42"
+      },
+      "competitions": [
+        {
+          "competitors": [
+            {
+              "homeAway": "home",
+              "score": "24",
+              "team": {
+                "displayName": "Kansas City Chiefs",
+                "abbreviation": "KC"
+              },
+              "id": "12"
+            },
+            {
+              "homeAway": "away",
+              "score": "21",
+              "team": {
+                "displayName": "Buffalo Bills",
+                "abbreviation": "BUF"
+              },
+              "id": "2"
+            }
+          ],
+          "situation": {
+            "possession": "12",
+            "downDistanceText": "2nd & 7",
+            "lastPlay": {
+              "text": "Mahomes pass to Kelce for 12 yards",
+              "probability": {
+                "homeWinPercentage": 0.68
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "401547893",
+      "date": "2026-12-05T17:00:00Z",
+      "status": {
+        "type": {
+          "state": "post"
+        },
+        "period": 4,
+        "displayClock": "0:00"
+      },
+      "competitions": [
+        {
+          "competitors": [
+            {
+              "homeAway": "home",
+              "score": "31",
+              "team": {
+                "displayName": "Dallas Cowboys",
+                "abbreviation": "DAL"
+              },
+              "id": "6"
+            },
+            {
+              "homeAway": "away",
+              "score": "28",
+              "team": {
+                "displayName": "Philadelphia Eagles",
+                "abbreviation": "PHI"
+              },
+              "id": "21"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "401547894",
+      "date": "2026-12-06T01:00:00Z",
+      "status": {
+        "type": {
+          "state": "pre"
+        },
+        "period": 0,
+        "displayClock": "0:00"
+      },
+      "competitions": [
+        {
+          "competitors": [
+            {
+              "homeAway": "home",
+              "score": "0",
+              "team": {
+                "displayName": "San Francisco 49ers",
+                "abbreviation": "SF"
+              },
+              "id": "25"
+            },
+            {
+              "homeAway": "away",
+              "score": "0",
+              "team": {
+                "displayName": "Seattle Seahawks",
+                "abbreviation": "SEA"
+              },
+              "id": "26"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

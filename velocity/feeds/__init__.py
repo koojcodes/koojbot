@@ -1,4 +1,4 @@
-"""Feed interfaces. The concrete feeds are stubs and do not touch the network."""
+"""Read-only market and sports feeds. No order placement."""
 
 from velocity.feeds.base import FeedNotWired, GameFeed, MarketFeed
 from velocity.feeds.kalshi import KalshiMarketFeed

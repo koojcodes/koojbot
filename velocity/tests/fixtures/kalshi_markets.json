@@ -1,0 +1,46 @@
+{
+  "markets": [
+    {
+      "ticker": "SPORTS-NFL-KC-WIN",
+      "title": "Kansas City Chiefs to Win",
+      "subtitle": "Sunday Night Football",
+      "series_ticker": "SPORTS-NFL",
+      "category": "sports",
+      "close_time": "2026-12-06T04:00:00Z",
+      "volume": 85000,
+      "yes_bid": 58,
+      "yes_ask": 62,
+      "no_bid": 38,
+      "no_ask": 42,
+      "status": "active"
+    },
+    {
+      "ticker": "SPORTS-NBA-POINTS",
+      "title": "Lakers vs Celtics Total Points",
+      "subtitle": "Over 220.5",
+      "series_ticker": "SPORTS-NBA",
+      "category": "sports",
+      "close_time": "2026-12-05T23:30:00Z",
+      "volume": 42000,
+      "yes_bid": 51,
+      "yes_ask": 54,
+      "no_bid": 46,
+      "no_ask": 49,
+      "status": "active"
+    },
+    {
+      "ticker": "PRES-2028-DEM",
+      "title": "Democratic Nominee 2028",
+      "subtitle": "Harris",
+      "series_ticker": "PRES-2028",
+      "category": "politics",
+      "close_time": "2028-08-20T00:00:00Z",
+      "volume": 250000,
+      "yes_bid": 35,
+      "yes_ask": 40,
+      "no_bid": 60,
+      "no_ask": 65,
+      "status": "active"
+    }
+  ]
+}

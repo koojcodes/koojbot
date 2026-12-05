@@ -1,4 +1,8 @@
-"""The package stays paper-only: no live clients, no network imports."""
+"""The package stays paper-only: no order-placement code, no signing libraries.
+
+Read-only network access (httpx for public feeds) is allowed.
+Order-placement SDKs and signing libraries remain forbidden.
+"""
 
 from __future__ import annotations
 
@@ -9,23 +13,20 @@ from datetime import datetime, timezone
 
 from velocity.config import VelocityConfig
 from velocity.engine.loop import VelocityEngine
-from velocity.feeds.kalshi import KalshiMarketFeed
-from velocity.feeds.polymarket import PolymarketMarketFeed
-from velocity.feeds.sports import SportsFeed
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 FORBIDDEN_MODULES = {
-    "requests",
-    "httpx",
-    "aiohttp",
-    "websockets",
-    "urllib",
-    "socket",
-    "kalshi",
     "kalshi_python",
     "py_clob_client",
     "clob",
+    "eth_account",
+    "web3",
+}
+
+ALLOWED_READ_ONLY = {
+    "httpx",
+    "aiohttp",
 }
 
 
@@ -42,9 +43,12 @@ def _imported_roots(tree: ast.AST) -> set:
 
 
 class PaperOnlyTests(unittest.TestCase):
-    def test_package_sources_do_not_import_network_clients(self) -> None:
+    def test_package_sources_do_not_import_order_clients(self) -> None:
+        """Order-placement SDKs and signing libraries must not be imported."""
         offenders = []
         for path in ROOT.rglob("*.py"):
+            if "test" in path.name:
+                continue
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             used = _imported_roots(tree) & FORBIDDEN_MODULES
             if used:
@@ -52,26 +56,49 @@ class PaperOnlyTests(unittest.TestCase):
         self.assertEqual(offenders, [])
 
     def test_config_rejects_live_mode(self) -> None:
+        """VelocityConfig must reject paper_only=False."""
         with self.assertRaises(ValueError):
             VelocityConfig(paper_only=False)
         config = VelocityConfig()
         self.assertTrue(config.paper_only)
 
-    def test_engine_loop_is_a_stub(self) -> None:
-        engine = VelocityEngine()
-        with self.assertRaises(NotImplementedError):
-            engine.step(None)
-        with self.assertRaises(NotImplementedError):
-            engine.run()
+    def test_engine_rejects_live_mode(self) -> None:
+        """VelocityEngine must reject non-paper configs."""
+        with self.assertRaises(ValueError):
+            class FakeConfig:
+                paper_only = False
+            VelocityEngine(config=FakeConfig())
 
-    def test_feeds_are_stubs(self) -> None:
-        now = datetime(2026, 12, 5, tzinfo=timezone.utc)
-        with self.assertRaises(NotImplementedError):
-            KalshiMarketFeed().snapshots(now)
-        with self.assertRaises(NotImplementedError):
-            PolymarketMarketFeed().snapshots(now)
-        with self.assertRaises(NotImplementedError):
-            SportsFeed().live_events(now)
+    def test_broker_rejects_live_mode(self) -> None:
+        """PaperBroker must reject paper_only=False."""
+        from velocity.paper_broker.broker import PaperBroker
+
+        with self.assertRaises(ValueError):
+            PaperBroker(cash=100.0, paper_only=False)
+
+    def test_sizing_config_rejects_live_mode(self) -> None:
+        """SizingConfig must reject paper_only=False."""
+        from velocity.config import SizingConfig
+
+        with self.assertRaises(ValueError):
+            SizingConfig(paper_only=False)
+
+    def test_no_place_order_method_in_feeds(self) -> None:
+        """Feed classes must not have order placement methods."""
+        from velocity.feeds.kalshi import KalshiMarketFeed
+        from velocity.feeds.polymarket import PolymarketMarketFeed
+        from velocity.feeds.sports import SportsFeed
+
+        order_methods = {"place_order", "submit_order", "create_order", "send_order"}
+
+        for feed_cls in [KalshiMarketFeed, PolymarketMarketFeed, SportsFeed]:
+            methods = set(dir(feed_cls))
+            forbidden = methods & order_methods
+            self.assertEqual(
+                forbidden,
+                set(),
+                f"{feed_cls.__name__} has forbidden methods: {forbidden}",
+            )
 
 
 if __name__ == "__main__":

@@ -1,13 +1,32 @@
 # Velocity
 
-Paper swing trading for liquid, fast-moving live sports markets on Kalshi and Polymarket. The edge is reacting to live game information and odds moves faster than a person can. This package is a clean scaffold. It does not place live orders.
+Paper swing trading for liquid, fast-moving live sports markets on Kalshi and Polymarket. The edge is reacting to live game information and odds moves faster than a person can. **This package is paper-only and does not place live orders.**
 
 The existing `bot/` NFL engine is untouched. Nothing in this folder is wired into `start.sh`.
 
-## Hard rules
+## Quick Start
+
+```bash
+# Install dependencies (httpx is required for live feeds)
+pip install httpx
+
+# Run a single cycle to test connectivity
+python -m velocity run --once
+
+# Run continuous paper trading
+python -m velocity run --paper
+
+# Check current state
+python -m velocity status
+
+# View trade history
+python -m velocity history --limit 50
+```
+
+## Hard Rules
 
 - Paper fills only. Constructors reject `paper_only=False`.
-- No live order path, no exchange SDK, no API keys, no network calls.
+- No live order path, no exchange SDK, no API keys for order placement.
 - Buys pay the best ask. Sells hit the best bid. Marks use the bid.
 - A position comes off on a momentum reversal, at the end of the trade window, or on a hard stop. It is not held to resolution.
 - One trade is at most 25% of the bankroll, and it never spends the whole bankroll.
@@ -20,7 +39,7 @@ The default trade window is 15 minutes. It tightens toward 5 minutes when the li
 
 Start at $5 a trade on a $50 paper bankroll. The goal is profit, with a daily scoreboard of $50 to $200. That scoreboard does not stop trading. Reaction latency (decision time minus the market-move time) is how the speed edge is measured.
 
-### Sizing precedence
+### Sizing Precedence
 
 The stored stake changes only when a trade closes. Reading the current size does not compound it.
 
@@ -44,11 +63,56 @@ What remains is ranked by depth, volume, and velocity. The top 10 go to the swee
 
 `hit_probability` is the chance the swing works. `expected_return` is the fractional gain if it does, not the payoff of holding to resolution.
 
-### Exits and the window
+### Exits and the Window
 
 Exit priority is hard stop, then reversal, then the window. A long reversal is a turn down from the local peak by the retrace threshold. A short reversal is a turn up from the local trough by that threshold. A print that is still the extreme has not turned.
 
 The hard stop and the retrace distance are scaffold defaults (15% of cost, and 0.03 in price). The spec requires both exits and does not name the figures. Liquidity floors, the 24-hour horizon, and the sweet-spot centers are scaffold defaults too. Named stake, bankroll, window, halt, and Kelly rules are the spec.
+
+## CLI Usage
+
+```bash
+# Run once (dry cycle) - fetches live data, scores markets, may paper-trade
+python -m velocity run --once
+
+# Run continuous paper loop with 30-second poll interval (default)
+python -m velocity run --paper
+
+# Custom poll interval
+python -m velocity run --paper --interval 60
+
+# Custom state directory
+python -m velocity run --paper --state-dir /path/to/state
+
+# View current state
+python -m velocity status
+
+# View trade history
+python -m velocity history
+python -m velocity history --limit 100
+```
+
+## Data Feeds
+
+The system fetches live data from public APIs (no authentication required for reads):
+
+| Feed | Source | Data |
+| --- | --- | --- |
+| Polymarket | Gamma API + CLOB | Active markets, orderbooks |
+| Kalshi | Public API | Open markets, orderbooks |
+| ESPN | Scoreboard API | Live NFL, NBA games |
+
+Feeds handle rate limits and transient failures with exponential backoff.
+
+## State Persistence
+
+State is persisted to `~/.velocity/` by default:
+
+- `paper_state.json` - Bankroll, positions, sizing state
+- `trades.log` - Human-readable trade log
+- `daily_summary.json` - Per-day P&L summaries
+
+State survives restarts. To reset, delete the state directory.
 
 ## Layout
 
@@ -56,22 +120,28 @@ The hard stop and the retrace distance are scaffold defaults (15% of cost, and 0
 velocity/
   README.md
   __init__.py
-  config.py                 paper defaults
-  models.py                 books, candidates, prints
-  sizing/adaptive.py        stake rules and half-Kelly
-  scanner/score.py          sweet-spot score
-  scanner/rank.py           filter, rank, shortlist
-  signals/momentum.py       momentum and reversal
-  signals/exits.py          stop, reversal, window
-  paper_broker/broker.py    bid/ask fills and ledger
-  metrics/performance.py    P&L, expectancy, latency
-  engine/window.py          15-minute adaptive window
-  engine/loop.py            loop stub
-  feeds/                    sports, Kalshi, Polymarket stubs
-  tests/                    unittest, no network
+  __main__.py             CLI entry point
+  config.py               paper defaults
+  models.py               books, candidates, prints
+  sizing/adaptive.py      stake rules and half-Kelly
+  scanner/score.py        sweet-spot score
+  scanner/rank.py         filter, rank, shortlist
+  signals/momentum.py     momentum and reversal
+  signals/exits.py        stop, reversal, window
+  paper_broker/broker.py  bid/ask fills and ledger
+  metrics/performance.py  P&L, expectancy, latency
+  engine/window.py        15-minute adaptive window
+  engine/loop.py          main trading loop
+  feeds/base.py           feed protocols
+  feeds/polymarket.py     Polymarket Gamma + CLOB
+  feeds/kalshi.py         Kalshi public API
+  feeds/sports.py         ESPN scoreboard
+  persistence/store.py    JSON state persistence
+  tests/                   pytest, no network
+  tests/fixtures/          recorded API responses
 ```
 
-## What is implemented
+## What is Implemented
 
 | Piece | State |
 | --- | --- |
@@ -82,27 +152,49 @@ velocity/
 | Adaptive trade window | Implemented |
 | Paper broker and ledger | Implemented |
 | P&L, expectancy, drawdown, reaction latency, daily target band | Implemented |
-| Sports, Kalshi, and Polymarket feeds | Stub. Calling them raises `FeedNotWired` |
-| `VelocityEngine.step` and `VelocityEngine.run` | Stub. They raise `NotImplementedError` |
+| Polymarket feed (Gamma + CLOB) | Implemented |
+| Kalshi feed (public API) | Implemented |
+| ESPN sports feed | Implemented |
+| `VelocityEngine.step` and `VelocityEngine.run` | Implemented |
+| State persistence (JSON) | Implemented |
+| CLI (`python -m velocity`) | Implemented |
 
-The engine, once wired, should pull snapshots from injected feeds, scan, buy the ask when the sizer allows, and sell the bid on the exit rules. It should pass realized nets back to the sizer and record latency. It should not grow an order client.
+## Running the Paper Soak
 
-## Build plan
+```bash
+pip install httpx
+python -m velocity run --once
+python -m velocity run --paper
+python -m velocity status
+python -m velocity history
+```
 
-1. **This tree.** Pure rules, a local paper ledger, and stubs. Unit tests stay offline.
-2. **Replay.** Drive the scanner, sizer, and broker from recorded books and game tapes. Still no sockets in tests.
-3. **Read-only adapters.** Public Kalshi and Polymarket quotes, plus a sports tape, behind the feed interfaces. Keep those clients out of the unit-test import path.
-4. **Paper loop.** Implement `VelocityEngine.step` on those feeds. Measure reaction latency against the move that triggered the decision.
-5. **Calibrate.** Adjust the sweet-spot centers, retrace, hard stop, and window from paper results.
+`--once` pulls public Polymarket and Kalshi sports books, prints the ranked shortlist, and paper-buys the top name when one qualifies and the book is flat. `--paper` repeats that every 30 seconds. State lands in `~/.velocity/` (`paper_state.json`, `trades.log`, `daily_summary.json`). A restart reloads cash, the open position, and the sizer. One position at a time: a second cycle will not stack another trade on top.
 
-Live order placement is out of scope.
+The book is long-only. It buys the outcome whose recent public prints are rising (the other side of a two-outcome market when the first outcome is falling). Velocity is the price change per minute over the last 5 minutes of public prints, or 15 minutes when the 5-minute tape is flat. Hit probability and expected swing return are paper heuristics from that speed and the adaptive window. They are not the payoff of holding to resolution. The scanner, sizer, and exit rules are unchanged.
+
+## Known Gaps
+
+- Polling only. There is no WebSocket, so reaction time includes the poll interval plus however old the latest public print is.
+- ESPN is used to mark a candidate live when a team name matches a game in progress. Score changes do not yet adjust the signal.
+- Kalshi's `close_time` is a settlement buffer that can sit days after the game. The feed uses the game date in the ticker instead, and only keeps games whose ticker date is today. The scanner still drops anything more than 24 hours from that estimated end.
+- One open paper position. A market that leaves the feed is sold at the last print when its window ends, so a vanished quote does not block the next entry.
+- No live order path. `py-clob-client`, `eth_account`, `web3`, and `kalshi_python` are not imported.
 
 ## Tests
 
 From the repo root, on Python 3.9 or newer:
 
-```
-python -m unittest discover -s velocity/tests -t . -p 'test_*.py'
+```bash
+pip install httpx pytest pytest-asyncio
+python -m pytest velocity/tests -q
 ```
 
-The tests use the standard library only. They do not open sockets.
+Tests use recorded fixtures and do not open sockets. `httpx` is imported by the feed modules and is not required for the parser tests.
+
+## Safety
+
+- **PAPER ONLY**: The `paper_only=True` constraint is enforced at multiple levels.
+- **No order SDKs**: py-clob-client, eth_account, and kalshi_python are not imported.
+- **No signing code**: No private keys, no wallet operations.
+- **Read-only feeds**: Only public market data endpoints are used.
