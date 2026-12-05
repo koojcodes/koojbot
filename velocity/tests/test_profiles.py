@@ -12,6 +12,7 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from velocity.engine.loop import Observation, VelocityEngine
 from velocity.models import LiveEvent, MarketCandidate, TopOfBook
@@ -308,7 +309,10 @@ class IsolationTests(unittest.TestCase):
             engines[0]._polymarket_feed = feed
             engines[0]._kalshi_feed = _Feed([])
             engines[0]._sports_feed = _Sports()
-            results = asyncio.run(run_cycle(engines, _when(900, 40)))
+            # Publishing is opt-in. Keep this fixture off the network even
+            # when a developer has a blob token in the environment.
+            with patch.dict("os.environ", {"BLOB_READ_WRITE_TOKEN": ""}):
+                results = asyncio.run(run_cycle(engines, _when(900, 40)))
             self.assertEqual(feed.calls, 1)
             self.assertEqual(results[0].trade_opened, "shared")
             self.assertIsNone(results[1].trade_opened)
