@@ -59,7 +59,12 @@ class PricePoint:
 
 @dataclass(frozen=True)
 class LiveEvent:
-    """A sports event a future feed will hand the scanner. Stub data only."""
+    """A sports event the sports feed hands the scanner.
+
+    Score and start time are optional. They let a profile tell a fresh
+    live-game event from a game that has been underway for a while.
+    ``start_time`` is unix seconds.
+    """
 
     event_id: str
     sport: str
@@ -67,3 +72,6 @@ class LiveEvent:
     is_live: bool
     home: str
     away: str
+    home_score: Optional[int] = None
+    away_score: Optional[int] = None
+    start_time: Optional[float] = None

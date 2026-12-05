@@ -88,6 +88,30 @@ class PaperBrokerTests(unittest.TestCase):
         marked = broker.unrealized("game", book)
         self.assertAlmostEqual(marked, -1.0)
 
+    def test_short_sells_the_bid_and_covers_on_the_ask(self) -> None:
+        broker = PaperBroker(cash=50.0)
+        entry = TopOfBook(best_bid=0.60, best_ask=0.62, bid_size=100.0, ask_size=100.0)
+        opened = broker.open_short("game", 6.0, entry, WHEN)
+        self.assertTrue(opened.accepted)
+        self.assertEqual(opened.fill.price, 0.60)
+        self.assertEqual(broker.positions["game"].side, "short")
+        self.assertGreater(broker.cash, 50.0)
+
+        cover_book = TopOfBook(best_bid=0.48, best_ask=0.50, bid_size=100.0, ask_size=100.0)
+        closed = broker.cover("game", cover_book, ts=WHEN)
+        self.assertTrue(closed.accepted)
+        self.assertEqual(closed.fill.price, 0.50)
+        self.assertGreater(closed.fill.realized_pnl, 0.0)
+        self.assertNotIn("game", broker.positions)
+        self.assertGreater(broker.cash, 50.0)
+
+    def test_short_refuses_an_all_in_budget(self) -> None:
+        broker = PaperBroker(cash=50.0)
+        book = TopOfBook(best_bid=0.60, best_ask=0.62, bid_size=1_000.0, ask_size=1_000.0)
+        refused = broker.open_short("game", 50.0, book, WHEN)
+        self.assertEqual(refused.reason, "all_in")
+        self.assertEqual(broker.cash, 50.0)
+
     def test_live_mode_cannot_be_constructed(self) -> None:
         with self.assertRaises(ValueError):
             PaperBroker(cash=50.0, paper_only=False)

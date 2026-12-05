@@ -61,6 +61,9 @@ class OpenPosition:
     avg_price: float
     opened_at: str
     signal_ts: Optional[str] = None
+    side: str = "long"
+    fade_anchor: Optional[float] = None
+    fade_extreme: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -112,6 +115,11 @@ class PaperState:
     net_pnls: List[float] = field(default_factory=list)
     cash: float = 50.0
     last_updated: str = ""
+    profile: str = ""
+    budget_window_start: float = 0.0
+    entries_this_window: int = 0
+    watched_market_id: str = ""
+    watched_score: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -129,6 +137,11 @@ class PaperState:
             "net_pnls": self.net_pnls,
             "cash": self.cash,
             "last_updated": self.last_updated,
+            "profile": self.profile,
+            "budget_window_start": self.budget_window_start,
+            "entries_this_window": self.entries_this_window,
+            "watched_market_id": self.watched_market_id,
+            "watched_score": self.watched_score,
         }
 
     @classmethod
@@ -155,6 +168,11 @@ class PaperState:
             net_pnls=d.get("net_pnls", []),
             cash=float(d.get("cash", d.get("bankroll", 50.0))),
             last_updated=d.get("last_updated", ""),
+            profile=d.get("profile", ""),
+            budget_window_start=float(d.get("budget_window_start", 0.0)),
+            entries_this_window=int(d.get("entries_this_window", 0)),
+            watched_market_id=d.get("watched_market_id", ""),
+            watched_score=float(d.get("watched_score", 0.0)),
         )
 
 
