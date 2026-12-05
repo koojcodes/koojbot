@@ -8,11 +8,11 @@ Nothing here places an order. Do not deploy until the pull request is approved.
 
 Each bot is one card, ranked by bankroll:
 
-- Balance, P&L in dollars and percent, W–L, win rate, trade count
+- Balance, P&L in dollars and percent, W–L, win rate, trade count, total fees, and total slippage
 - **Open** — sport, market, side, stake, entry, and the current mark when the cycle has one
 - **Considering** — up to five names from this cycle’s shared scan that the bot did not take. Every bar that profile requires is listed with the threshold, the live value, and pass or fail, plus the reason it is blocked
 
-The bars are read from the loaded profile, including a `thresholds.json` overlay, plus the shared scanner floors (depth, volume, momentum, quote age, time to event, edge). Below the cards is a recent-trades feed. The header shows `updated Ns ago` and turns into a stale warning after 2 minutes.
+The bars are read from the loaded profile, including a `thresholds.json` overlay, plus the shared scanner floors (depth, volume, momentum, quote age, time to event, edge). Below the cards is a recent-trades feed. Each closed row shows that trade's fees and slippage, and an open bet shows the entry fee and entry slippage. The header shows `updated Ns ago` and turns into a stale warning after 2 minutes.
 
 Open and Considering start collapsed on a phone and open on a wide screen. Either way they toggle.
 

@@ -19,6 +19,7 @@ from velocity.feeds.base import FeedNotWired
 from velocity.models import LiveEvent, MarketCandidate, PricePoint, TopOfBook
 from velocity.paper_broker.broker import Fill, PaperBroker
 from velocity.paper_broker.broker import Position as BrokerPosition
+from velocity.paper_broker.impact import quote_mid, slippage_cost
 from velocity.persistence.store import (
     OpenPosition,
     PaperState,
@@ -140,6 +141,11 @@ class OpenTrade:
     decision_latency_ms: Optional[float] = None
     fade_anchor: Optional[float] = None
     fade_extreme: Optional[float] = None
+    mid_at_entry: float = 0.0
+    fill_entry_price: float = 0.0
+    entry_slippage_cost: float = 0.0
+    entry_fee: float = 0.0
+    entry_depth_source: str = ""
 
 
 class VelocityEngine:
@@ -231,6 +237,11 @@ class VelocityEngine:
                 side=pos.side or "long",
                 fade_anchor=pos.fade_anchor,
                 fade_extreme=pos.fade_extreme,
+                mid_at_entry=pos.mid_at_entry,
+                fill_entry_price=pos.fill_entry_price or pos.avg_price,
+                entry_slippage_cost=pos.entry_slippage_cost,
+                entry_fee=pos.entry_fee,
+                entry_depth_source=pos.entry_depth_source,
             )
 
     def _save_state(self) -> None:
@@ -251,7 +262,7 @@ class VelocityEngine:
         if self._broker is not None:
             self._state.cash = self._broker.cash
 
-        self._state.positions = {
+            self._state.positions = {
             mid: OpenPosition(
                 market_id=mid,
                 venue=t.venue,
@@ -263,6 +274,11 @@ class VelocityEngine:
                 side=t.side,
                 fade_anchor=t.fade_anchor,
                 fade_extreme=t.fade_extreme,
+                mid_at_entry=t.mid_at_entry,
+                fill_entry_price=t.fill_entry_price,
+                entry_slippage_cost=t.entry_slippage_cost,
+                entry_fee=t.entry_fee,
+                entry_depth_source=t.entry_depth_source,
             )
             for mid, t in self._open_trades.items()
         }
@@ -406,11 +422,15 @@ class VelocityEngine:
                     continue
                 quote = _quote_for_missing_market(trade, last_price)
                 if trade.side == "short":
-                    result = self._broker.cover(market_id, quote.book, ts=now)
+                    result = self._broker.cover(
+                        market_id, quote.book, ts=now, venue=trade.venue
+                    )
                 else:
-                    result = self._broker.sell(market_id, quote.book, ts=now)
+                    result = self._broker.sell(
+                        market_id, quote.book, ts=now, venue=trade.venue
+                    )
                 if result.accepted and result.fill is not None:
-                    self._book_close(trade, result.fill, "window_end", now)
+                    self._book_close(trade, result.fill, "window_end", now, quote.book)
                     closed_ids.append(market_id)
                 continue
 
@@ -451,23 +471,51 @@ class VelocityEngine:
                 continue
 
             if trade.side == "short":
-                result = self._broker.cover(market_id, candidate.book, ts=now)
+                result = self._broker.cover(
+                    market_id, candidate.book, ts=now, venue=trade.venue
+                )
             else:
-                result = self._broker.sell(market_id, candidate.book, ts=now)
+                result = self._broker.sell(
+                    market_id, candidate.book, ts=now, venue=trade.venue
+                )
             if not result.accepted or result.fill is None:
                 continue
 
-            self._book_close(trade, result.fill, exit_reason, now)
+            self._book_close(trade, result.fill, exit_reason, now, candidate.book)
             closed_ids.append(market_id)
 
         return closed_ids
 
-    def _book_close(self, trade: OpenTrade, fill: Fill, exit_reason: str, now: datetime) -> None:
-        """Record a paper sell, update the sizer, and drop the open trade."""
+    def _book_close(
+        self,
+        trade: OpenTrade,
+        fill: Fill,
+        exit_reason: str,
+        now: datetime,
+        book: TopOfBook,
+    ) -> None:
+        """Record a paper close, update the sizer, and drop the open trade.
+
+        ``net_pnl`` is the cash result. The fill prices already include the
+        book walk or the liquidity penalty, and both fees are in that cash.
+        """
         if self._state is None or self._sizer is None:
             return
         net_pnl = fill.realized_pnl or 0.0
-        gross_pnl = net_pnl + fill.fees
+        fraction = (fill.shares / trade.shares) if trade.shares else 1.0
+        entry_fee = trade.entry_fee * fraction
+        exit_fee = fill.fees
+        fees = entry_fee + exit_fee
+        gross_pnl = net_pnl + fees
+        aggressor = "buy" if trade.side == "short" else "sell"
+        exit_reference = quote_mid(book)
+        exit_slip = slippage_cost(aggressor, fill.price, exit_reference, fill.shares)
+        if trade.entry_depth_source == "penalty" or fill.depth_source == "penalty":
+            depth_source = "penalty"
+        elif trade.entry_depth_source == "book" or fill.depth_source == "book":
+            depth_source = "book"
+        else:
+            depth_source = fill.depth_source or trade.entry_depth_source
         record = TradeRecord(
             trade_id=uuid.uuid4().hex[:12],
             market_id=trade.market_id,
@@ -477,19 +525,28 @@ class VelocityEngine:
             entry_price=trade.entry_price,
             exit_price=fill.price,
             shares=fill.shares,
-            cost=trade.cost,
+            cost=trade.cost * fraction,
             proceeds=fill.notional,
             gross_pnl=gross_pnl,
-            fees=fill.fees,
+            fees=fees,
             net_pnl=net_pnl,
             entry_ts=trade.opened_at.isoformat(),
             exit_ts=now.isoformat(),
             exit_reason=exit_reason,
             decision_latency_ms=trade.decision_latency_ms,
+            mid_at_entry=trade.mid_at_entry,
+            fill_entry_price=trade.fill_entry_price or trade.entry_price,
+            entry_slippage_cost=trade.entry_slippage_cost * fraction,
+            mid_at_exit=exit_reference,
+            fill_exit_price=fill.price,
+            exit_slippage_cost=exit_slip,
+            entry_fee=entry_fee,
+            exit_fee=exit_fee,
+            depth_source=depth_source,
         )
         self._state.trade_history.append(record)
         append_trade_log(record, self._state_dir)
-        self._sizer.record_close(gross_pnl, fill.fees)
+        self._sizer.record_close(gross_pnl, fees)
         self._open_trades.pop(trade.market_id, None)
 
     async def _try_open_trade(
@@ -522,7 +579,13 @@ class VelocityEngine:
             budget = min(decision.size, cap * 0.999)
             if budget <= 0.0 or budget >= self._broker.cash:
                 continue
-            result = self._broker.buy(candidate.market_id, budget, candidate.book, ts=now)
+            result = self._broker.buy(
+                candidate.market_id,
+                budget,
+                candidate.book,
+                ts=now,
+                venue=candidate.venue,
+            )
 
             if not result.accepted or result.fill is None:
                 continue
@@ -536,6 +599,7 @@ class VelocityEngine:
             latency_ms = None
             if candidate.move_at is not None:
                 latency_ms = max(0.0, (now.timestamp() - candidate.move_at) * 1000.0)
+            reference, slip = _entry_slip(candidate.book, fill, "buy")
 
             self._open_trades[candidate.market_id] = OpenTrade(
                 market_id=candidate.market_id,
@@ -550,6 +614,11 @@ class VelocityEngine:
                 signal_ts=now.timestamp(),
                 price_history=[PricePoint(ts=now.timestamp(), price=fill.price)],
                 decision_latency_ms=latency_ms,
+                mid_at_entry=reference,
+                fill_entry_price=fill.price,
+                entry_slippage_cost=slip,
+                entry_fee=fill.fees,
+                entry_depth_source=fill.depth_source,
             )
 
             return candidate.market_id
@@ -973,7 +1042,13 @@ class VelocityEngine:
         budget = self._order_budget(spec.size_up_factor if spec.sniper else 1.0)
         if budget is None:
             return None
-        result = self._broker.buy(candidate.market_id, budget, candidate.book, ts=now)
+        result = self._broker.buy(
+            candidate.market_id,
+            budget,
+            candidate.book,
+            ts=now,
+            venue=candidate.venue,
+        )
         if not result.accepted or result.fill is None:
             self._cycle_note = result.reason
             return None
@@ -1021,13 +1096,23 @@ class VelocityEngine:
                 self._cycle_note = "no bid"
                 return None
             result = self._broker.open_short(
-                candidate.market_id, budget, candidate.book, ts=now
+                candidate.market_id,
+                budget,
+                candidate.book,
+                ts=now,
+                venue=candidate.venue,
             )
         else:
             if candidate.book.best_ask is None or candidate.book.best_ask <= 0.0:
                 self._cycle_note = "no ask"
                 return None
-            result = self._broker.buy(candidate.market_id, budget, candidate.book, ts=now)
+            result = self._broker.buy(
+                candidate.market_id,
+                budget,
+                candidate.book,
+                ts=now,
+                venue=candidate.venue,
+            )
         if not result.accepted or result.fill is None:
             self._cycle_note = result.reason
             return None
@@ -1055,11 +1140,14 @@ class VelocityEngine:
         if side == "short":
             cost = fill.notional - fill.fees
             first_price = candidate.book.best_ask or fill.price
+            aggressor = "sell"
         else:
             cost = fill.notional + fill.fees
             # Mark the tape on the bid. Seeding it with the ask we paid makes
             # the spread look like a reversal on the next cycle.
             first_price = candidate.book.best_bid or fill.price
+            aggressor = "buy"
+        reference, slip = _entry_slip(candidate.book, fill, aggressor)
         self._open_trades[candidate.market_id] = OpenTrade(
             market_id=candidate.market_id,
             venue=candidate.venue,
@@ -1075,6 +1163,11 @@ class VelocityEngine:
             decision_latency_ms=_latency_ms(candidate, now),
             fade_anchor=fade_anchor,
             fade_extreme=fade_extreme,
+            mid_at_entry=reference,
+            fill_entry_price=fill.price,
+            entry_slippage_cost=slip,
+            entry_fee=fill.fees,
+            entry_depth_source=fill.depth_source,
         )
         self._state.entries_this_window += 1
         self._cycle_note = "opened"
@@ -1096,6 +1189,12 @@ class VelocityEngine:
             candidate.price_velocity,
             self.config.window,
         )
+
+
+def _entry_slip(book: TopOfBook, fill: Fill, aggressor: str) -> Tuple[float, float]:
+    """Reference price and the dollars given up versus that reference."""
+    reference = quote_mid(book)
+    return reference, slippage_cost(aggressor, fill.price, reference, fill.shares)
 
 
 def _exit_price(trade: OpenTrade, candidate: MarketCandidate) -> float:

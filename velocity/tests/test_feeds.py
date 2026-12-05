@@ -83,6 +83,14 @@ class PolymarketParsingTests(unittest.TestCase):
         self.assertEqual(bid_size, 1500.0)
         self.assertEqual(ask_size, 1200.0)
 
+    def test_orderbook_levels_are_sorted_best_first(self) -> None:
+        from velocity.feeds.polymarket import orderbook_levels
+
+        bids, asks = orderbook_levels(load_fixture("polymarket_orderbook.json"))
+        self.assertEqual([price for price, _size in bids], [0.63, 0.62, 0.61])
+        self.assertEqual([price for price, _size in asks], [0.67, 0.68, 0.69])
+        self.assertEqual(bids[0][1], 1500.0)
+
     def test_parse_orderbook_empty(self) -> None:
         """Handle empty orderbook."""
         from velocity.feeds.polymarket import _parse_orderbook
@@ -405,6 +413,23 @@ class QuoteMathTests(unittest.TestCase):
         self.assertAlmostEqual(ask_size, 8.0)
         self.assertGreater(bid_depth, 0.0)
         self.assertGreater(ask_depth, 0.0)
+
+    def test_kalshi_book_levels_imply_yes_asks_from_no_bids(self) -> None:
+        from velocity.feeds.kalshi import kalshi_book_levels
+
+        bids, asks = kalshi_book_levels(
+            {
+                "orderbook_fp": {
+                    "yes_dollars": [["0.2400", "10"], ["0.2000", "5"]],
+                    "no_dollars": [["0.7400", "8"], ["0.7000", "4"]],
+                }
+            }
+        )
+        self.assertEqual(bids[0], (0.24, 10.0))
+        self.assertEqual(bids[1][0], 0.20)
+        self.assertAlmostEqual(asks[0][0], 0.26)
+        self.assertEqual(asks[0][1], 8.0)
+        self.assertAlmostEqual(asks[1][0], 0.30)
 
 
 if __name__ == "__main__":

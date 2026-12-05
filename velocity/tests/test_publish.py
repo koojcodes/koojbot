@@ -159,6 +159,10 @@ class ConsideringTests(unittest.TestCase):
             self.assertGreater(bet["cost"], 0.0)
             self.assertAlmostEqual(bet["entry_price"], 0.64)
             self.assertAlmostEqual(bet["mark"], 0.60)
+            self.assertGreater(bet["entry_fee"], 0.0)
+            self.assertIn("entry_slippage_cost", bet)
+            self.assertIn("fill_entry_price", bet)
+            self.assertIn("depth_source", bet)
             considered = [row["market_id"] for row in profile["considering"]]
             self.assertNotIn("lakers", considered)
             self.assertIn("rangers", considered)
@@ -291,9 +295,16 @@ class ConsideringTests(unittest.TestCase):
                         shares=10.0,
                         cost=5.0,
                         proceeds=5.5,
-                        gross_pnl=0.5,
-                        fees=0.0,
+                        gross_pnl=0.6 if index == 11 else 0.5,
+                        fees=0.11 if index == 11 else 0.0,
                         net_pnl=0.5,
+                        entry_fee=0.05 if index == 11 else 0.0,
+                        exit_fee=0.06 if index == 11 else 0.0,
+                        entry_slippage_cost=0.02 if index == 11 else 0.0,
+                        exit_slippage_cost=0.03 if index == 11 else 0.0,
+                        fill_entry_price=0.51 if index == 11 else 0.0,
+                        fill_exit_price=0.54 if index == 11 else 0.0,
+                        depth_source="book" if index == 11 else "",
                         entry_ts="2026-12-05T00:00:00+00:00",
                         exit_ts="2026-12-05T00:%02d:00+00:00" % index,
                         exit_reason="window_end",
@@ -306,6 +317,16 @@ class ConsideringTests(unittest.TestCase):
             self.assertEqual(len(profile["recent_trades"]), 10)
             self.assertEqual(profile["recent_trades"][0]["exit_ts"], "2026-12-05T00:11:00+00:00")
             self.assertEqual(profile["recent_trades"][0]["sport"], "NBA")
+            latest = profile["recent_trades"][0]
+            self.assertAlmostEqual(latest["fees"], 0.11)
+            self.assertAlmostEqual(latest["entry_fee"], 0.05)
+            self.assertAlmostEqual(latest["exit_fee"], 0.06)
+            self.assertAlmostEqual(latest["entry_slippage_cost"], 0.02)
+            self.assertAlmostEqual(latest["exit_slippage_cost"], 0.03)
+            self.assertAlmostEqual(latest["gross_pnl"], 0.6)
+            self.assertEqual(latest["depth_source"], "book")
+            self.assertAlmostEqual(profile["total_fees"], 0.11)
+            self.assertAlmostEqual(profile["total_slippage"], 0.05)
             self.assertEqual(profile["wins"], 12)
             self.assertAlmostEqual(profile["pnl"], 6.0)
             self.assertIsNotNone(profile["updated_at"])

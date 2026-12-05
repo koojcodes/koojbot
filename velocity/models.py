@@ -3,21 +3,33 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
+
+
+@dataclass(frozen=True)
+class BookLevel:
+    """One resting price level. ``size`` is in shares (contracts)."""
+
+    price: float
+    size: float
 
 
 @dataclass(frozen=True)
 class TopOfBook:
-    """Best bid and ask supplied by the caller.
+    """Best bid and ask, plus the depth behind them when the feed has it.
 
     Sizes are in shares. A missing price means that side is not quotable.
-    Fills use these prices directly and never a midpoint.
+    ``bids`` are highest price first. ``asks`` are lowest price first.
+    An empty ladder with a positive top size is one level at that top.
+    Fills walk the ladder. They do not invent a price when the side is missing.
     """
 
     best_bid: Optional[float]
     best_ask: Optional[float]
     bid_size: float = 0.0
     ask_size: float = 0.0
+    bids: Tuple[BookLevel, ...] = ()
+    asks: Tuple[BookLevel, ...] = ()
 
 
 @dataclass(frozen=True)

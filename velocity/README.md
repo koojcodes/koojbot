@@ -31,7 +31,7 @@ python -m velocity scoreboard --json
 
 - Paper fills only. Constructors reject `paper_only=False`.
 - No live order path, no exchange SDK, no API keys for order placement.
-- Buys pay the best ask. Sells hit the best bid. Marks use the bid.
+- Buys walk the asks and sells walk the bids. A thin or missing ladder pays the top of that side plus the liquidity penalty in `docs/FILLS_AND_FEES.md`. A side with no price is refused. Marks used for the exit decision stay on the touch.
 - A position comes off on a momentum reversal, at the end of the trade window, or on a hard stop. It is not held to resolution. `every15` uses a 30-minute hard cap instead of the adaptive window, ignores a reversal for the first 90 seconds, and still obeys the hard stop immediately.
 - Adaptive profiles still cap one trade at 25% of the bankroll. `halfwallet` is the exception and bets 50% of current cash, still strictly under 100%. A profile never spends the whole bankroll.
 
@@ -47,7 +47,7 @@ Start at $5 a trade on a $50 paper bankroll. The goal is profit, with a daily sc
 
 The stored stake changes only when a trade closes. Reading the current size does not compound it.
 
-1. Net P&L is gross minus fees. That net updates the bankroll and the peak.
+1. Net P&L is the cash result: fill prices (so the book walk or the penalty is already in them) minus taker fees. That net updates the bankroll and the peak.
 2. A bankroll at least 20% under its peak resets the stored stake to $5. This outranks a raise, a cut, and the $200 halve.
 3. With fewer than 20 closed trades, the stake stays where it is (it starts at $5).
 4. After 20 closes, the rules use the last 20 nets:
@@ -99,7 +99,7 @@ python -m velocity status --profile five30
 python -m velocity history --profile halfwallet
 ```
 
-`scoreboard` prints bankroll, P&L in dollars and percent versus the $50 start, trade count, win rate, expectancy, max drawdown, and open positions, best bankroll first. `--json` also writes `~/.velocity/scoreboard.json`.
+`scoreboard` prints bankroll, P&L in dollars and percent versus the $50 start, trade count, win rate, expectancy, max drawdown, total fees, total slippage, and open positions, best bankroll first. Bankroll, P&L, and expectancy use `net_pnl`. `--json` writes `~/.velocity/scoreboard.json` with `total_fees` and `total_slippage` on each profile.
 
 ## CLI Usage
 
@@ -122,6 +122,10 @@ python -m velocity status
 # View trade history
 python -m velocity history
 python -m velocity history --limit 100
+
+# Preview fees and a conservative slippage estimate on stored trades
+python -m velocity.scripts.reprice_history
+python -m velocity.scripts.reprice_history --apply
 ```
 
 ## Data Feeds
@@ -160,19 +164,25 @@ velocity/
   scanner/score.py        sweet-spot score
   scanner/rank.py         filter, rank, shortlist
   signals/momentum.py     momentum and reversal
+  signals/conviction.py   every15 high-conviction gates
   signals/exits.py        stop, reversal, window
-  paper_broker/broker.py  bid/ask fills and ledger
+  paper_broker/broker.py  cash ledger
+  paper_broker/impact.py  book walk and liquidity penalty
+  fees.py                 Kalshi and Polymarket taker fees
   metrics/performance.py  P&L, expectancy, latency
   engine/window.py        15-minute adaptive window
   engine/loop.py          main trading loop
   engine/runner.py        shared scan across profiles
   profiles.py             every15, five30, halfwallet, sniper, fade
   scoreboard.py           cross-profile comparison
+  considering.py          why a name was not taken
+  publish.py              scoreboard upload for the dashboard
   feeds/base.py           feed protocols
   feeds/polymarket.py     Polymarket Gamma + CLOB
   feeds/kalshi.py         Kalshi public API
   feeds/sports.py         ESPN scoreboard
   persistence/store.py    JSON state persistence
+  scripts/reprice_history.py  fees and slippage on stored trades
   tests/                   pytest, no network
   tests/fixtures/          recorded API responses
 ```
