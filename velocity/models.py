@@ -1,0 +1,67 @@
+"""Shared paper-trading records. No I/O."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+
+@dataclass(frozen=True)
+class TopOfBook:
+    """Best bid and ask supplied by the caller.
+
+    Sizes are in shares. A missing price means that side is not quotable.
+    Fills use these prices directly and never a midpoint.
+    """
+
+    best_bid: Optional[float]
+    best_ask: Optional[float]
+    bid_size: float = 0.0
+    ask_size: float = 0.0
+
+
+@dataclass(frozen=True)
+class MarketCandidate:
+    """One contract the scanner can accept or reject.
+
+    ``hit_probability`` is the estimated chance the swing works.
+    ``expected_return`` is the fractional gain if it does (0.12 means 12%),
+    measured on the swing, not on holding to resolution.
+    ``price_velocity`` is absolute probability points per minute.
+    Depth and volume are in dollars.
+    """
+
+    market_id: str
+    venue: str
+    title: str
+    category: str
+    bid_depth_dollars: float
+    ask_depth_dollars: float
+    volume_dollars: float
+    price_velocity: float
+    last_update_age_seconds: float
+    seconds_to_resolution: Optional[float]
+    is_live: bool
+    hit_probability: float
+    expected_return: float
+    book: TopOfBook
+
+
+@dataclass(frozen=True)
+class PricePoint:
+    """A single trade or quote print. ``ts`` is unix seconds."""
+
+    ts: float
+    price: float
+
+
+@dataclass(frozen=True)
+class LiveEvent:
+    """A sports event a future feed will hand the scanner. Stub data only."""
+
+    event_id: str
+    sport: str
+    label: str
+    is_live: bool
+    home: str
+    away: str
