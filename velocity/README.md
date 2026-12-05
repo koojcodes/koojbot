@@ -32,7 +32,7 @@ python -m velocity scoreboard --json
 - Paper fills only. Constructors reject `paper_only=False`.
 - No live order path, no exchange SDK, no API keys for order placement.
 - Buys walk the asks and sells walk the bids. A thin or missing ladder pays the top of that side plus the liquidity penalty in `docs/FILLS_AND_FEES.md`. A side with no price is refused. Marks used for the exit decision stay on the touch.
-- A position comes off on a momentum reversal, at the end of the trade window, or on a hard stop. It is not held to resolution.
+- A position comes off on a momentum reversal, at the end of the trade window, or on a hard stop. It is not held to resolution. `every15` uses a 30-minute hard cap instead of the adaptive window, ignores a reversal for the first 90 seconds, and still obeys the hard stop immediately.
 - Adaptive profiles still cap one trade at 25% of the bankroll. `halfwallet` is the exception and bets 50% of current cash, still strictly under 100%. A profile never spends the whole bankroll.
 
 ## Strategy
@@ -81,7 +81,7 @@ The window is a budget, not a timer. A profile trades when its setup shows up, a
 
 | Profile | Budget | What it does |
 | --- | --- | --- |
-| `every15` | 1 trade / 15 min | Best qualified name, adaptive size. Skip the window if the scan is empty. |
+| `every15` | 1 trade / 15 min cap | High-conviction only. Sweet-spot score at least 0.85, a sustained rise (3 prints over at least 60 seconds, not one tick), book depth at least $5,000, volume at least $10,000, spread at most 0.025, velocity at least 0.01 per minute, quote younger than 45 seconds, and both sides of the book strictly inside 0.10 and 0.90. Sit out when nothing clears. Adaptive size. Hold up to 30 minutes while the thesis is intact; hard stop still exits immediately. |
 | `five30` | 5 trades / 30 min | One new name per cycle, adaptive size, up to five open. |
 | `halfwallet` | 1 trade / 60 min | Half of current cash on the single best name. A score of 0.80 or better is taken immediately; otherwise the best name seen in the hour is taken in the last five minutes. A 20% drawdown bets the $5 base stake instead of half the wallet. |
 | `sniper` | 1 trade / 15 min | Top sweet-spot score at least 0.80, and either a sharp velocity (0.03 per minute) or a live game that just started or just changed score. Adaptive size times 2, still inside the 25% cap. |
@@ -164,6 +164,7 @@ velocity/
   scanner/score.py        sweet-spot score
   scanner/rank.py         filter, rank, shortlist
   signals/momentum.py     momentum and reversal
+  signals/conviction.py   every15 high-conviction gates
   signals/exits.py        stop, reversal, window
   paper_broker/broker.py  cash ledger
   paper_broker/impact.py  book walk and liquidity penalty
@@ -174,6 +175,8 @@ velocity/
   engine/runner.py        shared scan across profiles
   profiles.py             every15, five30, halfwallet, sniper, fade
   scoreboard.py           cross-profile comparison
+  considering.py          why a name was not taken
+  publish.py              scoreboard upload for the dashboard
   feeds/base.py           feed protocols
   feeds/polymarket.py     Polymarket Gamma + CLOB
   feeds/kalshi.py         Kalshi public API
@@ -214,7 +217,7 @@ python -m velocity scoreboard
 python -m velocity status --profile every15
 ```
 
-`--once --profile all` pulls public Polymarket and Kalshi sports books once, prints the ranked shortlist, and lets each profile paper-trade from that scan. `--paper --profile all` repeats that every 30 seconds. Each wallet lands in `~/.velocity/<profile>/`. A restart reloads that profile's cash, open positions, and sizer. `every15` still will not stack a second trade inside the same 15-minute budget.
+`--once --profile all` pulls public Polymarket and Kalshi sports books once, prints the ranked shortlist, and lets each profile paper-trade from that scan. `--paper --profile all` repeats that every 30 seconds. Each wallet lands in `~/.velocity/<profile>/`. A restart reloads that profile's cash, open positions, and sizer. `every15` will not stack a second trade inside the same 15-minute cap, and it leaves the cap unused when the scan has no high-conviction setup.
 
 The book is long-only. It buys the outcome whose recent public prints are rising (the other side of a two-outcome market when the first outcome is falling). Velocity is the price change per minute over the last 5 minutes of public prints, or 15 minutes when the 5-minute tape is flat. Hit probability and expected swing return are paper heuristics from that speed and the adaptive window. They are not the payoff of holding to resolution. The scanner, sizer, and exit rules are unchanged.
 

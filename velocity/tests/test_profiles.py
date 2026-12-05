@@ -12,6 +12,7 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from velocity.engine.loop import Observation, VelocityEngine
 from velocity.models import LiveEvent, MarketCandidate, TopOfBook
@@ -42,22 +43,57 @@ def _candidate(
     bid: float = 0.60,
     ask: float = 0.64,
     title: str = "",
+    *,
+    bid_depth: float = 2_000.0,
+    ask_depth: float = 2_000.0,
+    volume: float = 20_000.0,
+    age: float = 5.0,
+    move_at: float = None,
 ) -> MarketCandidate:
     return MarketCandidate(
         market_id=market_id,
         venue="polymarket",
         title=title or ("Game %s" % market_id),
         category="sports",
-        bid_depth_dollars=2_000.0,
-        ask_depth_dollars=2_000.0,
-        volume_dollars=20_000.0,
+        bid_depth_dollars=bid_depth,
+        ask_depth_dollars=ask_depth,
+        volume_dollars=volume,
         price_velocity=velocity,
-        last_update_age_seconds=5.0,
+        last_update_age_seconds=age,
         seconds_to_resolution=3_600.0,
         is_live=True,
         hit_probability=hit,
         expected_return=expected,
         book=TopOfBook(best_bid=bid, best_ask=ask, bid_size=500.0, ask_size=500.0),
+        move_at=move_at,
+    )
+
+
+def _liquid(
+    market_id: str,
+    bid: float,
+    ask: float = None,
+    velocity: float = 0.012,
+    hit: float = 0.62,
+    expected: float = 0.12,
+    **extra,
+) -> MarketCandidate:
+    """A name that clears every15's book, price, and score gates."""
+    if ask is None:
+        ask = bid + 0.02
+    return _candidate(
+        market_id,
+        velocity=velocity,
+        hit=hit,
+        expected=expected,
+        bid=bid,
+        ask=ask,
+        bid_depth=extra.pop("bid_depth", 4_000.0),
+        ask_depth=extra.pop("ask_depth", 4_000.0),
+        volume=extra.pop("volume", 25_000.0),
+        age=extra.pop("age", 5.0),
+        move_at=extra.pop("move_at", None),
+        title=extra.pop("title", ""),
     )
 
 
@@ -92,36 +128,194 @@ class ProfilePresetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(EVERY15, paper_only=False)
 
+    def test_other_profiles_keep_their_gates_and_every15_keeps_the_sizer(self) -> None:
+        self.assertTrue(EVERY15.conviction)
+        self.assertEqual(EVERY15.min_score, 0.85)
+        self.assertEqual(EVERY15.max_position_pct, 0.25)
+        self.assertEqual(EVERY15.sizing_mode, "adaptive")
+        for spec in (FIVE30, HALFWALLET, SNIPER, FADE):
+            self.assertFalse(spec.conviction)
+            self.assertFalse(spec.thesis_hold)
+            self.assertEqual(spec.min_hold_seconds, 0.0)
+        self.assertEqual(FIVE30.min_score, 0.0)
+        self.assertEqual(FIVE30.max_entries, 5)
+        self.assertTrue(HALFWALLET.defer_for_best)
+        self.assertEqual(HALFWALLET.immediate_score, 0.80)
+        self.assertEqual(HALFWALLET.wallet_fraction, 0.50)
+        self.assertEqual(HALFWALLET.max_position_pct, 0.50)
+        self.assertEqual(SNIPER.min_score, 0.80)
+        self.assertEqual(SNIPER.sniper_score, 0.80)
+        self.assertEqual(SNIPER.sharp_velocity, 0.03)
+        self.assertEqual(SNIPER.size_up_factor, 2.0)
+        self.assertTrue(FADE.fade)
+        self.assertEqual(FADE.fade_move, 0.06)
+        self.assertEqual(FADE.hold_seconds, 15.0 * 60.0)
+        config = velocity_config_for(EVERY15)
+        self.assertEqual(config.sizing.base_size, 5.0)
+        self.assertEqual(config.sizing.max_position_pct, 0.25)
+        self.assertEqual(config.sizing.size_floor, 2.0)
+        self.assertEqual(config.sizing.cut_factor, 0.5)
+        self.assertEqual(config.sizing.drawdown_reset_pct, 0.20)
+        self.assertEqual(config.sizing.daily_halt_pct, 0.40)
+        self.assertEqual(config.window.hard_stop_fraction, 0.15)
+        self.assertEqual(config.window.retrace_threshold, 0.03)
+        self.assertTrue(config.paper_only)
+
+
+def _walk(engine, market_id: str, start: float, bids, **extra):
+    last = None
+    for index, bid in enumerate(bids):
+        last = _step(
+            engine,
+            _when(900, start + index * 30),
+            [_liquid(market_id, bid, **extra)],
+        )
+    return last
+
 
 class Every15Tests(unittest.TestCase):
+    def test_sits_out_when_nothing_clears_and_does_not_spend_the_window(self) -> None:
+        from velocity.scanner.score import sweet_spot_score
+
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = _engine(Path(tmp), EVERY15)
+            empty = _step(engine, _when(900, 15), [])
+            self.assertIsNone(empty.trade_opened)
+            self.assertEqual(empty.note, "nothing qualified")
+            self.assertEqual(engine._state.entries_this_window, 0)
+
+            # Last minutes of the window. A perfect score on one print is
+            # not a quota fill.
+            late = _step(engine, _when(900, 840), [_liquid("late", 0.60)])
+            self.assertIsNone(late.trade_opened)
+            self.assertEqual(late.note, "no momentum")
+            self.assertEqual(engine._state.entries_this_window, 0)
+
+            # Sits between sniper's 0.80 and every15's 0.85, so it must not
+            # be taken even if it is the best name on the board.
+            score = sweet_spot_score(0.71, 0.12)
+            self.assertGreater(score, 0.80)
+            self.assertLess(score, EVERY15.min_score)
+            weak = _step(
+                engine,
+                _when(900, 870),
+                [_liquid("weak", 0.60, hit=0.71, expected=0.12)],
+            )
+            self.assertIsNone(weak.trade_opened)
+            self.assertEqual(weak.note, "below min score")
+            self.assertEqual(engine._state.entries_this_window, 0)
+
+            opened = _walk(engine, "real", 10, (0.50, 0.53, 0.56))
+            self.assertEqual(opened.trade_opened, "real")
+            self.assertEqual(engine._state.entries_this_window, 1)
+
+    def test_rejects_thin_stale_and_extreme_markets(self) -> None:
+        when = _when(900, 40)
+        cases = (
+            ("thin", dict(bid_depth=200.0, ask_depth=200.0), "illiquid"),
+            ("soft", dict(volume=2_000.0), "illiquid"),
+            ("wide", dict(bid=0.60, ask=0.66), "wide spread"),
+            ("aged", dict(age=60.0), "stale"),
+            ("old-print", dict(move_at=when.timestamp() - 400.0), "stale"),
+            ("favorite", dict(bid=0.91, ask=0.93), "extreme price"),
+            ("longshot", dict(bid=0.05, ask=0.07), "extreme price"),
+            ("dead", dict(velocity=0.006), "low velocity"),
+        )
+        for market_id, extra, note in cases:
+            with tempfile.TemporaryDirectory() as tmp:
+                engine = _engine(Path(tmp), EVERY15)
+                result = _step(engine, when, [_liquid(market_id, extra.pop("bid", 0.60), **extra)])
+                self.assertIsNone(result.trade_opened, market_id)
+                self.assertEqual(result.note, note, market_id)
+                self.assertEqual(engine._state.entries_this_window, 0, market_id)
+                self.assertEqual(engine._open_trades, {}, market_id)
+
+    def test_skips_an_unqualified_leader(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = _engine(Path(tmp), EVERY15)
+            last = None
+            for index, bid in enumerate((0.50, 0.53, 0.56)):
+                rows = [
+                    _liquid(
+                        "hot",
+                        0.91,
+                        ask=0.93,
+                        bid_depth=20_000.0,
+                        ask_depth=20_000.0,
+                        volume=100_000.0,
+                    ),
+                    _liquid("ok", bid),
+                ]
+                last = _step(engine, _when(900, 10 + index * 30), rows)
+            self.assertIsNotNone(last)
+            self.assertEqual(last.trade_opened, "ok")
+            self.assertNotIn("hot", engine._open_trades)
+
     def test_one_entry_per_window_and_a_fresh_window_can_trade_again(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             engine = _engine(Path(tmp), EVERY15)
-            first = _step(engine, _when(900, 30), [_candidate("m1")])
+            first = _walk(engine, "m1", 10, (0.50, 0.53, 0.56))
             self.assertEqual(first.trade_opened, "m1")
 
-            crashed = _candidate("m1", bid=0.20, ask=0.24)
-            stopped = _step(engine, _when(900, 90), [crashed])
+            crashed = _liquid("m1", 0.20, ask=0.24)
+            stopped = _step(engine, _when(900, 100), [crashed])
             self.assertIn("m1", stopped.trades_closed)
             self.assertIsNone(stopped.trade_opened)
             self.assertEqual(engine._state.trade_history[-1].exit_reason, "hard_stop")
 
-            blocked = _step(engine, _when(900, 120), [_candidate("m2")])
+            blocked = _walk(engine, "m2", 130, (0.50, 0.53, 0.56))
             self.assertIsNone(blocked.trade_opened)
             self.assertEqual(blocked.note, "window budget used")
 
-            nxt = _step(engine, _when(900, 930), [_candidate("m2")])
+            nxt = _walk(engine, "m2", 930, (0.50, 0.53, 0.56))
             self.assertEqual(nxt.trade_opened, "m2")
 
-    def test_reversal_still_closes_a_long_before_the_hold_ends(self) -> None:
+    def test_min_hold_blocks_same_cycle_noise_and_a_later_reversal_still_closes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             engine = _engine(Path(tmp), EVERY15)
-            opened = _step(engine, _when(900, 20), [_candidate("m1", bid=0.60, ask=0.64)])
+            opened_at = _when(900, 70)
+            opened = _walk(engine, "m1", 10, (0.50, 0.53, 0.56))
             self.assertEqual(opened.trade_opened, "m1")
-            _step(engine, _when(900, 50), [_candidate("m1", bid=0.70, ask=0.72)])
-            turned = _step(engine, _when(900, 80), [_candidate("m1", bid=0.66, ask=0.68)])
+            self.assertEqual(opened.timestamp, opened_at)
+
+            same_cycle = _step(engine, opened_at, [_liquid("m1", 0.52)])
+            self.assertEqual(same_cycle.trades_closed, [])
+            self.assertIn("m1", engine._open_trades)
+
+            crash = _step(engine, opened_at, [_liquid("m1", 0.20, ask=0.24)])
+            self.assertIn("m1", crash.trades_closed)
+            self.assertEqual(engine._state.trade_history[-1].exit_reason, "hard_stop")
+            self.assertEqual(engine._state.trade_history[-1].entry_ts, opened_at.isoformat())
+            self.assertEqual(engine._state.trade_history[-1].exit_ts, opened_at.isoformat())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = _engine(Path(tmp), EVERY15)
+            opened = _walk(engine, "m1", 10, (0.50, 0.53, 0.56))
+            self.assertEqual(opened.trade_opened, "m1")
+            _step(engine, _when(900, 100), [_liquid("m1", 0.64)])
+            early = _step(engine, _when(900, 130), [_liquid("m1", 0.60)])
+            self.assertEqual(early.trades_closed, [])
+            self.assertIn("m1", engine._open_trades)
+            turned = _step(engine, _when(900, 170), [_liquid("m1", 0.60)])
             self.assertIn("m1", turned.trades_closed)
             self.assertEqual(engine._state.trade_history[-1].exit_reason, "reversal")
+
+    def test_window_end_does_not_dump_a_position_that_is_still_intact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = _engine(Path(tmp), EVERY15)
+            # Velocity 0.04 would pin the adaptive window at 5 minutes.
+            opened = _walk(engine, "m1", 10, (0.50, 0.53, 0.56), velocity=0.04)
+            self.assertEqual(opened.trade_opened, "m1")
+            self.assertEqual(engine._open_trades["m1"].window_seconds, 30.0 * 60.0)
+
+            held = _step(engine, _when(900, 70 + 360), [_liquid("m1", 0.55, velocity=0.04)])
+            self.assertEqual(held.trades_closed, [])
+            self.assertIn("m1", engine._open_trades)
+
+            finished = _step(engine, _when(900, 70 + 1800), [_liquid("m1", 0.55, velocity=0.04)])
+            self.assertIn("m1", finished.trades_closed)
+            self.assertEqual(engine._state.trade_history[-1].exit_reason, "window_end")
+            self.assertNotIn("m1", engine._open_trades)
 
 
 class Five30Tests(unittest.TestCase):
@@ -304,14 +498,21 @@ class IsolationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             engines = build_profile_engines(root, ["every15", "sniper"])
-            feed = _Feed([_candidate("shared", velocity=0.01)])
+            feed = _Feed([_liquid("shared", 0.50)])
             engines[0]._polymarket_feed = feed
             engines[0]._kalshi_feed = _Feed([])
             engines[0]._sports_feed = _Sports()
-            results = asyncio.run(run_cycle(engines, _when(900, 40)))
-            self.assertEqual(feed.calls, 1)
+            # Publishing is opt-in. Keep this fixture off the network even
+            # when a developer has a blob token in the environment.
+            with patch.dict("os.environ", {"BLOB_READ_WRITE_TOKEN": ""}):
+                results = None
+                for index, bid in enumerate((0.50, 0.53, 0.56)):
+                    feed.rows = [_liquid("shared", bid)]
+                    results = asyncio.run(run_cycle(engines, _when(900, 10 + index * 30)))
+                    self.assertEqual(feed.calls, index + 1)
+                    self.assertIsNone(results[1].trade_opened)
+            self.assertIsNotNone(results)
             self.assertEqual(results[0].trade_opened, "shared")
-            self.assertIsNone(results[1].trade_opened)
 
             every = json.loads((root / "every15" / "paper_state.json").read_text(encoding="utf-8"))
             sniper = json.loads((root / "sniper" / "paper_state.json").read_text(encoding="utf-8"))
