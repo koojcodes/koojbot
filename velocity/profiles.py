@@ -68,6 +68,24 @@ class ProfileSpec:
     immediate_score: float = 0.80
     commit_tail_seconds: float = 300.0
     max_new_per_cycle: int = 1
+    # High-conviction gate. Off for every profile except every15, so the
+    # other four keep the scanner's bar and their own entry rules.
+    conviction: bool = False
+    min_book_depth_dollars: float = 0.0
+    min_volume_dollars: float = 0.0
+    max_spread: Optional[float] = None
+    min_abs_velocity: float = 0.0
+    max_quote_age_seconds: Optional[float] = None
+    max_move_age_seconds: Optional[float] = None
+    min_entry_price: float = 0.0
+    max_entry_price: float = 1.0
+    momentum_lookback_seconds: float = 180.0
+    momentum_min_move: float = 0.03
+    momentum_min_points: int = 3
+    momentum_min_span_seconds: float = 60.0
+    min_hold_seconds: float = 0.0
+    max_hold_seconds: Optional[float] = None
+    thesis_hold: bool = False
     paper_only: bool = True
 
     def __post_init__(self) -> None:
@@ -108,6 +126,38 @@ class ProfileSpec:
             raise ValueError("commit_tail_seconds cannot be negative")
         if self.hold_seconds is not None and self.hold_seconds <= 0.0:
             raise ValueError("hold_seconds must be positive")
+        if self.min_book_depth_dollars < 0.0 or self.min_volume_dollars < 0.0:
+            raise ValueError("liquidity minimums cannot be negative")
+        if self.max_spread is not None and self.max_spread <= 0.0:
+            raise ValueError("max_spread must be positive")
+        if self.min_abs_velocity < 0.0:
+            raise ValueError("min_abs_velocity cannot be negative")
+        if self.max_quote_age_seconds is not None and self.max_quote_age_seconds < 0.0:
+            raise ValueError("max_quote_age_seconds cannot be negative")
+        if self.max_move_age_seconds is not None and self.max_move_age_seconds < 0.0:
+            raise ValueError("max_move_age_seconds cannot be negative")
+        if not 0.0 <= self.min_entry_price < self.max_entry_price <= 1.0:
+            raise ValueError("entry prices must sit inside [0, 1]")
+        if self.momentum_lookback_seconds <= 0.0:
+            raise ValueError("momentum_lookback_seconds must be positive")
+        if self.momentum_min_move < 0.0:
+            raise ValueError("momentum_min_move cannot be negative")
+        if self.momentum_min_points < 2:
+            raise ValueError("momentum_min_points must be at least 2")
+        if self.momentum_min_span_seconds < 0.0:
+            raise ValueError("momentum_min_span_seconds cannot be negative")
+        if self.min_hold_seconds < 0.0:
+            raise ValueError("min_hold_seconds cannot be negative")
+        if self.max_hold_seconds is not None and self.max_hold_seconds <= 0.0:
+            raise ValueError("max_hold_seconds must be positive")
+        if (
+            self.thesis_hold
+            and (
+                self.max_hold_seconds is None
+                or self.max_hold_seconds <= self.min_hold_seconds
+            )
+        ):
+            raise ValueError("thesis hold needs a hard max longer than the minimum hold")
 
 
 def budget_window_start(now_ts: float, budget_seconds: float) -> float:
@@ -120,14 +170,33 @@ def budget_window_start(now_ts: float, budget_seconds: float) -> float:
 EVERY15 = ProfileSpec(
     name="every15",
     description=(
-        "At most one trade per 15-minute window. The window is a budget: "
-        "take the best qualified name when it shows up, or skip the window."
+        "At most one trade per 15-minute window, and only on a high-conviction "
+        "setup. The window is a cap, not a quota: sit out when nothing clears "
+        "the bar. A position is not sold on the soft timer while it is still "
+        "on thesis. The hard stop and a 30-minute max hold still apply."
     ),
     budget_seconds=15.0 * 60.0,
     max_entries=1,
     max_open=1,
     top_only=True,
     sizing_mode="adaptive",
+    min_score=0.85,
+    conviction=True,
+    min_book_depth_dollars=5_000.0,
+    min_volume_dollars=10_000.0,
+    max_spread=0.025,
+    min_abs_velocity=0.01,
+    max_quote_age_seconds=45.0,
+    max_move_age_seconds=180.0,
+    min_entry_price=0.10,
+    max_entry_price=0.90,
+    momentum_lookback_seconds=180.0,
+    momentum_min_move=0.03,
+    momentum_min_points=3,
+    momentum_min_span_seconds=60.0,
+    min_hold_seconds=90.0,
+    max_hold_seconds=30.0 * 60.0,
+    thesis_hold=True,
 )
 
 FIVE30 = ProfileSpec(
