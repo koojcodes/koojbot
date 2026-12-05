@@ -8,6 +8,9 @@ Usage:
     python -m velocity scoreboard --json
     python -m velocity status --profile sniper
     python -m velocity history --profile fade
+    python -m velocity live status
+    python -m velocity live enable sniper
+    python -m velocity live kill --all
 """
 
 from __future__ import annotations
@@ -318,6 +321,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Where to write scoreboard.json (default: <state-dir>/scoreboard.json)",
     )
 
+    live_shared = argparse.ArgumentParser(add_help=False)
+    live_shared.add_argument(
+        "--state-dir",
+        help="Root directory for profile state (default: ~/.velocity)",
+    )
+    live = subparsers.add_parser(
+        "live",
+        help="Real-money switch. Off until you enable one profile.",
+    )
+    live_sub = live.add_subparsers(dest="live_command", required=True)
+    enable = live_sub.add_parser(
+        "enable",
+        parents=[live_shared],
+        help="Arm one profile after a typed confirmation",
+    )
+    enable.add_argument("profile_name", metavar="profile")
+    live_sub.add_parser(
+        "status",
+        parents=[live_shared],
+        help="Show paper/live mode and the eligibility gate",
+    )
+    kill = live_sub.add_parser(
+        "kill",
+        parents=[live_shared],
+        help="Revert to paper and cancel resting real orders",
+    )
+    kill.add_argument("profile_name", nargs="?", metavar="profile")
+    kill.add_argument("--all", action="store_true", help="Revert every profile and write HALT")
+
     args = parser.parse_args(argv)
 
     if args.command == "run":
@@ -328,8 +360,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _show_history(args)
     if args.command == "scoreboard":
         return _show_scoreboard(args)
+    if args.command == "live":
+        return _live_command(args)
     parser.print_help()
     return 1
+
+
+def _live_command(args: argparse.Namespace) -> int:
+    """Enable, status, or kill. Enabling does not send an order."""
+    from velocity.live.control import (
+        enable_live,
+        expected_phrase,
+        format_status,
+        kill_live,
+    )
+    from velocity.profiles import get_profile
+
+    root = _state_root(args)
+    try:
+        if args.live_command == "status":
+            print(format_status(root))
+            return 0
+        if args.live_command == "enable":
+            try:
+                get_profile(args.profile_name)
+            except KeyError as exc:
+                print(exc.args[0] if exc.args else "unknown profile")
+                return 2
+            expected = expected_phrase(args.profile_name)
+            try:
+                typed = input("Type %s to confirm:\n" % expected)
+            except EOFError:
+                typed = ""
+            result = enable_live(root, args.profile_name, typed)
+            print(result.message)
+            return result.exit_code
+        if args.live_command == "kill":
+            if args.all and args.profile_name:
+                print("name one profile or pass --all")
+                return 2
+            result = kill_live(
+                root,
+                profile=args.profile_name,
+                all_profiles=bool(args.all),
+            )
+            print(result.message)
+            return result.exit_code
+    except KeyError as exc:
+        print(exc.args[0] if exc.args else "unknown profile")
+        return 2
+    print("unknown live command")
+    return 2
 
 
 if __name__ == "__main__":

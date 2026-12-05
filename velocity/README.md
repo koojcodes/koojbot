@@ -1,6 +1,6 @@
 # Velocity
 
-Paper swing trading for liquid, fast-moving live sports markets on Kalshi and Polymarket. The edge is reacting to live game information and odds moves faster than a person can. **This package is paper-only and does not place live orders.**
+Paper swing trading for liquid, fast-moving live sports markets on Kalshi and Polymarket. The edge is reacting to live game information and odds moves faster than a person can. **Real orders stay off** until you arm one profile. See [docs/LIVE_TRADING.md](../docs/LIVE_TRADING.md).
 
 The existing `bot/` NFL engine is untouched. Nothing in this folder is wired into `start.sh`.
 
@@ -29,8 +29,8 @@ python -m velocity scoreboard --json
 
 ## Hard Rules
 
-- Paper fills only. Constructors reject `paper_only=False`.
-- No live order path, no exchange SDK, no API keys for order placement.
+- Paper fills are the default. `VelocityConfig` and `PaperBroker` still reject `paper_only=False`.
+- A per-profile live switch exists and ships off. It talks only to the Polymarket US REST API. International Polymarket order SDKs are not imported. Keys are not read from the repo.
 - Buys pay the best ask. Sells hit the best bid. Marks use the bid.
 - A position comes off on a momentum reversal, at the end of the trade window, or on a hard stop. It is not held to resolution.
 - Adaptive profiles still cap one trade at 25% of the bankroll. `halfwallet` is the exception and bets 50% of current cash, still strictly under 100%. A profile never spends the whole bankroll.
@@ -173,6 +173,7 @@ velocity/
   feeds/kalshi.py         Kalshi public API
   feeds/sports.py         ESPN scoreboard
   persistence/store.py    JSON state persistence
+  live/                    Polymarket US orders, off until `live enable`
   tests/                   pytest, no network
   tests/fixtures/          recorded API responses
 ```
@@ -218,7 +219,7 @@ The book is long-only. It buys the outcome whose recent public prints are rising
 - Kalshi's `close_time` is a settlement buffer that can sit days after the game. The feed uses the game date in the ticker instead, and only keeps games whose ticker date is today. The scanner still drops anything more than 24 hours from that estimated end.
 - `every15`, `sniper`, `halfwallet`, and `fade` hold one position. `five30` holds up to five. A market that leaves the feed is closed at the last print when its hold ends, so a vanished quote does not block the next entry.
 - `fade` shorts are paper inventory inside this process. They are not orders on a venue.
-- No live order path. `py-clob-client`, `eth_account`, `web3`, and `kalshi_python` are not imported.
+- Live orders are off until `python -m velocity live enable <profile>`. The path is Polymarket US only. `py-clob-client`, `eth_account`, `web3`, and `kalshi_python` are not imported.
 
 ## Tests
 
@@ -233,7 +234,8 @@ Tests use recorded fixtures and do not open sockets. `httpx` is imported by the 
 
 ## Safety
 
-- **PAPER ONLY**: The `paper_only=True` constraint is enforced at multiple levels.
+- **Paper by default**: `paper_only=True` stays locked on the config, the sizer, and the paper broker.
+- **Live is a separate switch**: `python -m velocity live enable <profile>` after the paper gate. It does not send an order by itself. See `docs/LIVE_TRADING.md`.
 - **No order SDKs**: py-clob-client, eth_account, and kalshi_python are not imported.
-- **No signing code**: No private keys, no wallet operations.
-- **Read-only feeds**: Only public market data endpoints are used.
+- **Keys stay out of the repo**: Polymarket US credentials load from the Keychain or the environment only when a profile goes live.
+- **Read-only feeds**: Public market data for the scanner is separate from order placement.

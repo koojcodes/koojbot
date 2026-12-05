@@ -16,7 +16,8 @@ def reject_live(paper_only: bool) -> None:
     """Refuse any attempt to turn this package into a live trader."""
     if paper_only is not True:
         raise ValueError(
-            "velocity is paper-only. Live order placement is not implemented."
+            "velocity config stays paper-only. Per-profile live mode is a "
+            "separate switch and defaults off."
         )
 
 

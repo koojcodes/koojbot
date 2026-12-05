@@ -40,6 +40,12 @@ class TradeRecord:
     exit_ts: str
     exit_reason: str
     decision_latency_ms: Optional[float] = None
+    # Realistic-fill fields. Missing numbers are 0. ``depth_source`` is set
+    # only when the fill was priced off a real book; the live gate ignores
+    # trades that do not have it.
+    entry_slippage_cost: float = 0.0
+    exit_slippage_cost: float = 0.0
+    depth_source: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

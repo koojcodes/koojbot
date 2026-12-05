@@ -1,7 +1,9 @@
-"""Velocity swing trading on live sports markets. Paper only.
+"""Velocity swing trading on live sports markets.
 
-This package is a clean scaffold. It does not place live orders, does not
-read secrets, and does not import exchange clients.
+Paper trading is the default. Real orders stay off until the owner runs
+``python -m velocity live enable <profile>``. See docs/LIVE_TRADING.md.
+The package does not read secrets unless that switch is turned on, and it
+does not import an exchange order SDK.
 """
 
 from __future__ import annotations
