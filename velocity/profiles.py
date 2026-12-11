@@ -47,6 +47,8 @@ LEGACY_PROFILE_NAMES: Tuple[str, ...] = (
 )
 PROFILE_NAMES: Tuple[str, ...] = ACTIVE_PROFILE_NAMES
 KNOWN_PROFILE_NAMES: Tuple[str, ...] = ACTIVE_PROFILE_NAMES + LEGACY_PROFILE_NAMES
+# Paper runners that are not in ``--profile all`` and cannot be armed live.
+PAPER_RUNNER_NAMES: Tuple[str, ...] = ("btc15m_lead",)
 
 _LEGACY_FILES = (STATE_FILE, TRADE_LOG_FILE, DAILY_SUMMARY_FILE)
 _LOCKED_FIELDS = {"name", "paper_only", "description"}
@@ -118,6 +120,11 @@ class ProfileSpec:
     flatten_before_start_seconds: float = 0.0
     shadow: bool = False
     lag_cents: float = 0.03
+    # BTC 15-minute lead profile. The sports loop does not trade these.
+    settle_at_expiry: bool = False
+    min_lead_bps: float = 5.0
+    min_seconds_remaining: float = 300.0
+    inside_fair: float = 0.01
     paper_only: bool = True
 
     def __post_init__(self) -> None:
@@ -210,6 +217,16 @@ class ProfileSpec:
             raise ValueError("lag_cents must be positive")
         if self.shadow and self.quote_both:
             raise ValueError("shadow mode does not quote")
+        if self.min_lead_bps <= 0.0:
+            raise ValueError("min_lead_bps must be positive")
+        if self.min_seconds_remaining < 0.0:
+            raise ValueError("min_seconds_remaining cannot be negative")
+        if not 0.0 < self.inside_fair < 1.0:
+            raise ValueError("inside_fair must sit inside (0, 1)")
+        if self.settle_at_expiry and self.use_reversal_exit:
+            raise ValueError("expiry settlement does not use a reversal exit")
+        if self.settle_at_expiry and not 20.0 <= self.limit_ttl_seconds <= 30.0:
+            raise ValueError("expiry settlement rests a limit for 20 to 30 seconds")
 
 
 def budget_window_start(now_ts: float, budget_seconds: float) -> float:
@@ -367,6 +384,34 @@ SPREAD_MM = ProfileSpec(
     max_entry_price=0.85,
 )
 
+BTC15M_LEAD = ProfileSpec(
+    name="btc15m_lead",
+    description=(
+        "Paper only. Shadow-log each Polymarket US BTC 15-minute window "
+        "against a public spot print. When the spot is at least 5 bps off "
+        "the open and 5 minutes remain, rest a passive buy 1 cent inside "
+        "fair, capped at 10 percent of the 3-cent ladder, for 25 seconds. "
+        "No hard stop and no late exit. Settle at the window close."
+    ),
+    budget_seconds=15.0 * 60.0,
+    max_entries=4,
+    max_open=1,
+    hard_stop_fraction=0.99,
+    use_reversal_exit=False,
+    passive_entry=True,
+    limit_ttl_seconds=25.0,
+    limit_price="bid",
+    depth_cap_fraction=0.10,
+    near_touch=0.03,
+    require_ladder=True,
+    allowed_venues=("polymarket_us",),
+    settle_at_expiry=True,
+    min_lead_bps=5.0,
+    min_seconds_remaining=300.0,
+    inside_fair=0.01,
+    paper_only=True,
+)
+
 VENUE_LAG = ProfileSpec(
     name="venue_lag",
     description=(
@@ -390,7 +435,16 @@ VENUE_LAG = ProfileSpec(
 
 PROFILES: Dict[str, ProfileSpec] = {
     spec.name: spec
-    for spec in (EVERY15, FADE, SPREAD_MM, VENUE_LAG, FIVE30, HALFWALLET, SNIPER)
+    for spec in (
+        EVERY15,
+        FADE,
+        SPREAD_MM,
+        VENUE_LAG,
+        FIVE30,
+        HALFWALLET,
+        SNIPER,
+        BTC15M_LEAD,
+    )
 }
 
 
@@ -402,7 +456,7 @@ def get_profile(name: str) -> ProfileSpec:
     try:
         return PROFILES[key]
     except KeyError:
-        known = ", ".join(PROFILE_NAMES)
+        known = ", ".join(PROFILE_NAMES + PAPER_RUNNER_NAMES)
         raise KeyError("unknown profile %r (expected %s)" % (name, known))
 
 
