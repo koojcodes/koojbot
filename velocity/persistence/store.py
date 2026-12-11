@@ -137,6 +137,9 @@ class PaperState:
     entries_this_window: int = 0
     watched_market_id: str = ""
     watched_score: float = 0.0
+    # 0 means an older file that was opened on the $50 book.
+    starting_bankroll: float = 0.0
+    resting_orders: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -159,6 +162,8 @@ class PaperState:
             "entries_this_window": self.entries_this_window,
             "watched_market_id": self.watched_market_id,
             "watched_score": self.watched_score,
+            "starting_bankroll": self.starting_bankroll,
+            "resting_orders": list(self.resting_orders),
         }
 
     @classmethod
@@ -190,12 +195,51 @@ class PaperState:
             entries_this_window=int(d.get("entries_this_window", 0)),
             watched_market_id=d.get("watched_market_id", ""),
             watched_score=float(d.get("watched_score", 0.0)),
+            starting_bankroll=float(d.get("starting_bankroll") or 0.0),
+            resting_orders=[
+                item for item in (d.get("resting_orders") or []) if isinstance(item, dict)
+            ],
         )
 
 
 def _ensure_dir(state_dir: Path) -> None:
     """Create state directory if needed."""
     state_dir.mkdir(parents=True, exist_ok=True)
+
+
+def state_file_exists(state_dir: Optional[Path] = None) -> bool:
+    """True when this profile already has a paper wallet on disk."""
+    if state_dir is None:
+        state_dir = DEFAULT_STATE_DIR
+    return (state_dir / STATE_FILE).is_file()
+
+
+def archive_profile_state(state_dir: Path) -> Optional[Path]:
+    """Move the paper wallet into ``archive/<timestamp>/`` and leave the mode files.
+
+    ``live_mode.json``, ``live_state.json``, and a ``HALT`` file stay put.
+    Returns the archive directory, or None when there was nothing to move.
+    """
+    if not state_dir.is_dir():
+        return None
+    movable = [
+        name
+        for name in (STATE_FILE, TRADE_LOG_FILE, DAILY_SUMMARY_FILE, "shadow_log.jsonl")
+        if (state_dir / name).is_file()
+    ]
+    if not movable:
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest = state_dir / "archive" / stamp
+    suffix = 0
+    while dest.exists():
+        suffix += 1
+        dest = state_dir / "archive" / ("%s-%d" % (stamp, suffix))
+    dest.mkdir(parents=True)
+    for name in movable:
+        source = state_dir / name
+        source.replace(dest / name)
+    return dest
 
 
 def load_state(state_dir: Optional[Path] = None) -> PaperState:

@@ -6,6 +6,7 @@ Runs scanner -> signals -> sizing -> paper_broker continuously or once.
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -19,7 +20,13 @@ from velocity.feeds.base import FeedNotWired
 from velocity.models import LiveEvent, MarketCandidate, PricePoint, TopOfBook
 from velocity.paper_broker.broker import Fill, PaperBroker
 from velocity.paper_broker.broker import Position as BrokerPosition
-from velocity.paper_broker.impact import quote_mid, slippage_cost
+from velocity.paper_broker.impact import (
+    depth_capped_shares,
+    has_real_ladder,
+    quote_mid,
+    slippage_cost,
+)
+from velocity.paper_broker.limits import RestingOrder, passive_limit_price
 from velocity.persistence.store import (
     OpenPosition,
     PaperState,
@@ -32,9 +39,11 @@ from velocity.persistence.store import (
 )
 from velocity.profiles import ProfileSpec, budget_window_start, velocity_config_for
 from velocity.scanner.rank import RankedMarket, rank_markets
+from velocity.feeds.polymarket_us import is_game_winner_type
 from velocity.signals.conviction import entry_block_reason
 from velocity.signals.exits import choose_exit
 from velocity.signals.fade import detect_overreaction
+from velocity.signals.venue_lag import best_reference, lag_side, markout
 from velocity.sizing.adaptive import AdaptiveSizer, ClosedTradeRecord
 
 _NAME_STOP = {
@@ -188,13 +197,28 @@ class VelocityEngine:
 
         self._running = False
         self._cycle_count = 0
+        self._last_candidates: List[MarketCandidate] = []
+        self._shadows: Dict[str, dict] = {}
+        self._rest_meta: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+        self._cycle_closes: List[str] = []
 
     def _init_state(self) -> None:
         """Initialize or restore state from disk."""
         if self._state is not None:
             return
 
+        from velocity.persistence.store import state_file_exists
+
+        existed = state_file_exists(self._state_dir)
         self._state = load_state(self._state_dir)
+        if not existed:
+            start = self.config.sizing.starting_bankroll
+            self._state.bankroll = start
+            self._state.peak = start
+            self._state.cash = start
+            self._state.day_start_bankroll = start
+            self._state.stake = self.config.sizing.base_size
+            self._state.starting_bankroll = start
 
         self._sizer = AdaptiveSizer(self.config.sizing)
         self._sizer.bankroll = self._state.bankroll
@@ -249,6 +273,13 @@ class VelocityEngine:
                 entry_fee=pos.entry_fee,
                 entry_depth_source=pos.entry_depth_source,
             )
+        if self._broker is not None:
+            for raw in self._state.resting_orders:
+                order = RestingOrder.from_dict(raw)
+                if not order.order_id or not order.market_id:
+                    continue
+                self._broker.resting.append(order)
+                self._broker._reserved += max(0.0, order.reserved_cash)
 
     def _save_state(self) -> None:
         """Persist current state to disk."""
@@ -267,6 +298,7 @@ class VelocityEngine:
             self._state.profile = self.profile.name
         if self._broker is not None:
             self._state.cash = self._broker.cash
+            self._state.resting_orders = [order.to_dict() for order in self._broker.resting]
 
             self._state.positions = {
             mid: OpenPosition(
@@ -448,11 +480,19 @@ class VelocityEngine:
                 quote = _quote_for_missing_market(trade, last_price)
                 if trade.side == "short":
                     result = broker.cover(
-                        market_id, quote.book, ts=now, venue=trade.venue
+                        market_id,
+                        quote.book,
+                        ts=now,
+                        venue=trade.venue,
+                        allow_penalty=not self._skip_penalty(),
                     )
                 else:
                     result = broker.sell(
-                        market_id, quote.book, ts=now, venue=trade.venue
+                        market_id,
+                        quote.book,
+                        ts=now,
+                        venue=trade.venue,
+                        allow_penalty=not self._skip_penalty(),
                     )
                 if result.accepted and result.fill is not None:
                     self._book_close(trade, result.fill, "window_end", now, quote.book)
@@ -497,11 +537,19 @@ class VelocityEngine:
 
             if trade.side == "short":
                 result = broker.cover(
-                    market_id, candidate.book, ts=now, venue=trade.venue
+                    market_id,
+                    candidate.book,
+                    ts=now,
+                    venue=trade.venue,
+                    allow_penalty=not self._skip_penalty(),
                 )
             else:
                 result = broker.sell(
-                    market_id, candidate.book, ts=now, venue=trade.venue
+                    market_id,
+                    candidate.book,
+                    ts=now,
+                    venue=trade.venue,
+                    allow_penalty=not self._skip_penalty(),
                 )
             if not result.accepted or result.fill is None:
                 continue
@@ -580,6 +628,7 @@ class VelocityEngine:
         append_trade_log(record, self._state_dir)
         self._sizer.record_close(gross_pnl, fees)
         self._open_trades.pop(trade.market_id, None)
+        self._cycle_closes.append(trade.market_id)
 
     async def _try_open_trade(
         self,
@@ -659,11 +708,11 @@ class VelocityEngine:
 
     def _velocity_root(self) -> Path:
         from velocity.persistence.store import DEFAULT_STATE_DIR
-        from velocity.profiles import PROFILE_NAMES
+        from velocity.profiles import KNOWN_PROFILE_NAMES
 
         if self._state_dir is None:
             return DEFAULT_STATE_DIR
-        if self._state_dir.name in PROFILE_NAMES:
+        if self._state_dir.name in KNOWN_PROFILE_NAMES:
             return self._state_dir.parent
         return self._state_dir
 
@@ -768,14 +817,20 @@ class VelocityEngine:
 
         self._remember_events(events, now)
         candidates = self._apply_live_marks(candidates, events)
+        self._last_candidates = list(candidates)
         self._record_tape(candidates, now)
+        self._cycle_closes = []
 
         closed_ids = await self._check_exits(now, candidates)
+        filled_now = self._poll_resting(now, candidates)
 
         scan_result = rank_markets(candidates, self.config.scanner)
         rejections = dict(Counter(item.reason for item in scan_result.rejected))
 
-        trade_opened = await self._try_open_trade(now, scan_result.selected)
+        trade_opened = filled_now or await self._try_open_trade(now, scan_result.selected)
+        for market_id in self._cycle_closes:
+            if market_id not in closed_ids:
+                closed_ids.append(market_id)
 
         self._save_state()
         self._cycle_count += 1
@@ -972,13 +1027,20 @@ class VelocityEngine:
         if not decision.allowed:
             self._cycle_note = decision.reason
             return None
+        if self._paper_strategy_blocked():
+            return None
+        # Quoting and shadowing are not new taker entries. A full inventory
+        # still has to be reduced or flattened.
+        if spec.shadow:
+            return self._shadow_lag(now)
+        if spec.quote_both:
+            return await self._quote_spread(now)
         if state.entries_this_window >= spec.max_entries:
             self._cycle_note = "window budget used"
             return None
         if len(self._open_trades) >= spec.max_open:
             self._cycle_note = "max open"
             return None
-
         if spec.fade:
             opened = await self._open_fade(now, ranked)
             return opened
@@ -1099,6 +1161,9 @@ class VelocityEngine:
         state = self._state
         if spec is None or state is None:
             return None
+        if not qualified and not state.watched_market_id:
+            self._cycle_note = "nothing qualified"
+            return None
         if qualified:
             top = qualified[0]
             if top.sweet_spot >= state.watched_score:
@@ -1156,6 +1221,8 @@ class VelocityEngine:
         if self._routing_live() and candidate.venue != "polymarket_us":
             self._cycle_note = "live orders are polymarket us only"
             return None
+        if spec.passive_entry:
+            return self._rest_maker(now, candidate, "buy", None, None)
         if candidate.book.best_ask is None or candidate.book.best_ask <= 0.0:
             self._cycle_note = "no ask"
             return None
@@ -1211,6 +1278,9 @@ class VelocityEngine:
         if self._routing_live() and candidate.venue != "polymarket_us":
             self._cycle_note = "live orders are polymarket us only"
             return None
+        if spec.passive_entry:
+            side = "sell" if setup.side == "short" else "buy"
+            return self._rest_maker(now, candidate, side, setup.anchor, setup.extreme)
         budget = self._order_budget(1.0)
         if budget is None:
             return None
@@ -1249,6 +1319,336 @@ class VelocityEngine:
             setup.extreme,
         )
         return candidate.market_id
+
+    def _skip_penalty(self) -> bool:
+        spec = self.profile
+        if spec is None:
+            return False
+        return bool(spec.require_ladder or spec.passive_entry or spec.quote_both)
+
+    def _paper_strategy_blocked(self) -> bool:
+        """Passive, quoting, and shadow strategies never send a live order."""
+        spec = self.profile
+        if spec is None:
+            return False
+        if not (spec.passive_entry or spec.shadow or spec.quote_both):
+            return False
+        if self._routing_live():
+            self._cycle_note = "paper-only strategy"
+            return True
+        return False
+
+    def _entry_block(self, candidate: MarketCandidate) -> Optional[str]:
+        spec = self.profile
+        if spec is None:
+            return None
+        venue = candidate.venue.strip().lower()
+        if spec.allowed_venues and venue not in tuple(
+            item.strip().lower() for item in spec.allowed_venues
+        ):
+            return "wrong venue"
+        if spec.game_winner_only and not is_game_winner_type(candidate.market_type):
+            return "not a game winner"
+        if spec.category_allow and not _category_allowed(candidate, spec.category_allow):
+            return "wrong sport"
+        book = candidate.book
+        bid = book.best_bid or 0.0
+        ask = book.best_ask or 0.0
+        if bid <= 0.0 or ask <= 0.0 or ask <= bid:
+            return "no quote"
+        if bid < spec.min_entry_price or ask > spec.max_entry_price:
+            return "extreme price"
+        spread = ask - bid
+        if spec.max_spread is not None and spread > spec.max_spread + 1e-12:
+            return "wide spread"
+        if spec.min_spread_width is not None and spread + 1e-12 < spec.min_spread_width:
+            return "spread too tight"
+        depth = candidate.bid_depth_dollars + candidate.ask_depth_dollars
+        if spec.min_book_depth_dollars > 0.0 and depth + 1e-9 < spec.min_book_depth_dollars:
+            return "illiquid"
+        if (
+            spec.max_book_depth_dollars is not None
+            and depth > spec.max_book_depth_dollars + 1e-9
+        ):
+            return "too deep"
+        if spec.require_ladder and not has_real_ladder(book):
+            return "no ladder"
+        return None
+
+    def _poll_resting(self, now: datetime, candidates: Sequence[MarketCandidate]) -> Optional[str]:
+        broker = self._broker
+        if broker is None or not broker.resting:
+            return None
+        quotes = {item.market_id: item.book for item in candidates}
+        by_id = {item.market_id: item for item in candidates}
+        opened: Optional[str] = None
+        for status, order, fill in broker.poll_limits(quotes, now.timestamp(), now):
+            anchor, extreme = self._rest_meta.pop(order.order_id, (None, None))
+            if status != "filled" or fill is None:
+                if not self._cycle_note:
+                    self._cycle_note = "limit expired"
+                continue
+            candidate = by_id.get(order.market_id)
+            book = quotes.get(order.market_id)
+            if candidate is None or book is None:
+                continue
+            if order.market_id in self._open_trades:
+                trade = self._open_trades.get(order.market_id)
+                if trade is not None:
+                    self._book_close(trade, fill, "maker_exit", now, book)
+                continue
+            side = "short" if fill.side == "short" else "long"
+            self._remember_open(now, candidate, fill, side, anchor, extreme)
+            opened = order.market_id
+        return opened
+
+    def _rest_maker(
+        self,
+        now: datetime,
+        candidate: MarketCandidate,
+        side: str,
+        fade_anchor: Optional[float],
+        fade_extreme: Optional[float],
+    ) -> Optional[str]:
+        """Park a passive limit. The fill, if any, happens on a later poll."""
+        spec = self.profile
+        broker = self._broker
+        state = self._state
+        if spec is None or broker is None or state is None:
+            return None
+        reason = self._entry_block(candidate)
+        if reason is not None:
+            self._cycle_note = reason
+            return None
+        if state.entries_this_window >= spec.max_entries:
+            self._cycle_note = "window budget used"
+            return None
+        if len(self._open_trades) >= spec.max_open:
+            self._cycle_note = "max open"
+            return None
+        mode = "mid" if spec.limit_price == "mid" else "touch"
+        limit = passive_limit_price(side, candidate.book, mode)
+        if limit is None:
+            self._cycle_note = "no quote"
+            return None
+        if limit < spec.min_entry_price or limit > spec.max_entry_price:
+            self._cycle_note = "extreme price"
+            return None
+        budget = self._order_budget(1.0)
+        if budget is None:
+            return None
+        if spec.inventory_cap_pct > 0.0 and self._sizer is not None:
+            room = self._sizer.bankroll * spec.inventory_cap_pct
+            if budget > room:
+                budget = room
+        if budget <= 0.0:
+            self._cycle_note = "inventory cap"
+            return None
+        depth_side = "bid" if side == "buy" else "ask"
+        shares = depth_capped_shares(
+            candidate.book,
+            depth_side,
+            budget / limit,
+            spec.depth_cap_fraction,
+            spec.near_touch,
+        )
+        if shares <= 1e-8:
+            self._cycle_note = "no ladder"
+            return None
+        result = broker.place_limit(
+            candidate.market_id,
+            side,
+            limit,
+            shares,
+            spec.limit_ttl_seconds,
+            now.timestamp(),
+            candidate.book,
+            venue=candidate.venue,
+        )
+        if not result.accepted:
+            self._cycle_note = result.reason
+            return None
+        order = broker.resting[-1]
+        self._rest_meta[order.order_id] = (fade_anchor, fade_extreme)
+        self._cycle_note = "resting"
+        return None
+
+    async def _quote_spread(self, now: datetime) -> Optional[str]:
+        spec = self.profile
+        if spec is None:
+            return None
+        for candidate in self._last_candidates:
+            if candidate.market_id in self._open_trades and self._must_flatten(candidate):
+                self._flatten_inventory(now, candidate)
+        for candidate in self._last_candidates:
+            held = self._open_trades.get(candidate.market_id)
+            if held is None or self._must_flatten(candidate):
+                continue
+            if held.side == "long":
+                self._rest_close(now, candidate, "sell")
+            else:
+                self._rest_close(now, candidate, "buy")
+            return None
+        if self._state is not None and self._state.entries_this_window >= spec.max_entries:
+            self._cycle_note = "window budget used"
+            return None
+        if len(self._open_trades) >= spec.max_open:
+            self._cycle_note = "max open"
+            return None
+        chosen = None
+        for candidate in self._last_candidates:
+            if self._must_flatten(candidate):
+                continue
+            reason = self._entry_block(candidate)
+            if reason is not None:
+                if not self._cycle_note:
+                    self._cycle_note = reason
+                continue
+            chosen = candidate
+            break
+        if chosen is None:
+            if not self._cycle_note:
+                self._cycle_note = "no quote"
+            return None
+        self._rest_maker(now, chosen, "buy", None, None)
+        self._rest_maker(now, chosen, "sell", None, None)
+        return None
+
+    def _rest_close(self, now: datetime, candidate: MarketCandidate, side: str) -> None:
+        """Rest the reducing side. Size is the open shares, still depth-capped."""
+        spec = self.profile
+        broker = self._broker
+        trade = self._open_trades.get(candidate.market_id)
+        if spec is None or broker is None or trade is None:
+            return None
+        mode = "mid" if spec.limit_price == "mid" else "touch"
+        limit = passive_limit_price(side, candidate.book, mode)
+        if limit is None:
+            self._cycle_note = "no quote"
+            return None
+        depth_side = "bid" if side == "buy" else "ask"
+        shares = depth_capped_shares(
+            candidate.book,
+            depth_side,
+            trade.shares,
+            spec.depth_cap_fraction,
+            spec.near_touch,
+        )
+        if shares <= 1e-8:
+            self._cycle_note = "no ladder"
+            return None
+        result = broker.place_limit(
+            candidate.market_id,
+            side,
+            limit,
+            shares,
+            spec.limit_ttl_seconds,
+            now.timestamp(),
+            candidate.book,
+            venue=candidate.venue,
+        )
+        if result.accepted:
+            self._cycle_note = "resting"
+        else:
+            self._cycle_note = result.reason
+        return None
+
+    def _must_flatten(self, candidate: MarketCandidate) -> bool:
+        spec = self.profile
+        if spec is None or spec.flatten_before_start_seconds <= 0.0:
+            return False
+        if candidate.is_live:
+            return True
+        if candidate.seconds_to_start is None:
+            return False
+        return 0.0 <= candidate.seconds_to_start <= spec.flatten_before_start_seconds
+
+    def _flatten_inventory(self, now: datetime, candidate: MarketCandidate) -> None:
+        broker = self._broker
+        trade = self._open_trades.get(candidate.market_id)
+        if broker is None or trade is None:
+            return
+        broker.cancel_resting(candidate.market_id)
+        if trade.side == "short":
+            result = broker.cover(
+                candidate.market_id,
+                candidate.book,
+                ts=now,
+                venue=candidate.venue,
+                allow_penalty=False,
+            )
+        else:
+            result = broker.sell(
+                candidate.market_id,
+                candidate.book,
+                ts=now,
+                venue=candidate.venue,
+                allow_penalty=False,
+            )
+        if result.accepted and result.fill is not None:
+            self._book_close(trade, result.fill, "flatten", now, candidate.book)
+        else:
+            self._cycle_note = result.reason or "no ladder"
+
+    def _shadow_lag(self, now: datetime) -> Optional[str]:
+        """Log a hypothetical maker entry. Does not touch the broker."""
+        spec = self.profile
+        if spec is None:
+            return None
+        books = list(self._last_candidates)
+        us_books = [item for item in books if item.venue == "polymarket_us"]
+        others = [item for item in books if item.venue != "polymarket_us"]
+        for us in us_books:
+            sample = self._shadows.get(us.market_id)
+            if sample is not None:
+                later = quote_mid(us.book)
+                sample["markout"] = markout(sample["side"], sample["us_mid"], later)
+                sample["later_mid"] = later
+                self._write_shadow(sample, "markout")
+                if now.timestamp() >= float(sample["ts"]) + spec.limit_ttl_seconds:
+                    self._shadows.pop(us.market_id, None)
+                continue
+            if self._entry_block(us) is not None:
+                continue
+            reference = best_reference(us, others)
+            if reference is None:
+                continue
+            us_mid = quote_mid(us.book)
+            ref_mid = quote_mid(reference.book)
+            side = lag_side(us_mid, ref_mid, spec.lag_cents)
+            if side is None:
+                continue
+            order_side = "buy" if side == "buy" else "sell"
+            limit = passive_limit_price(order_side, us.book, "touch")
+            if limit is None:
+                continue
+            row = {
+                "market_id": us.market_id,
+                "title": us.title,
+                "side": side,
+                "limit": limit,
+                "us_mid": us_mid,
+                "reference_venue": reference.venue,
+                "reference_market_id": reference.market_id,
+                "reference_mid": ref_mid,
+                "lag": ref_mid - us_mid,
+                "ts": now.timestamp(),
+                "markout": None,
+            }
+            self._shadows[us.market_id] = row
+            self._write_shadow(row, "shadow")
+            self._cycle_note = "shadow"
+        return None
+
+    def _write_shadow(self, sample: dict, status: str) -> None:
+        if self._state_dir is None:
+            return
+        row = dict(sample)
+        row["status"] = status
+        path = self._state_dir / "shadow_log.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row) + "\n")
 
     def _remember_open(
         self,
@@ -1341,6 +1741,17 @@ def _tape_price(candidate: MarketCandidate) -> Optional[float]:
 
 def _event_names(event: LiveEvent) -> List[str]:
     return _live_names((event,))
+
+
+def _category_allowed(candidate: MarketCandidate, allowed: Sequence[str]) -> bool:
+    blob = " ".join(
+        (
+            candidate.category or "",
+            candidate.title or "",
+            candidate.market_type or "",
+        )
+    ).lower()
+    return any(token.strip().lower() in blob for token in allowed if token.strip())
 
 
 def _latency_ms(candidate: MarketCandidate, now: datetime) -> Optional[float]:

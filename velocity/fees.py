@@ -8,8 +8,9 @@ order can be sent. This module does not place orders.
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 # Kalshi general taker coefficient. Maker coefficient is a quarter of that.
 # Series multiplier M scales both. See the July 7, 2026 fee schedule.
@@ -20,6 +21,15 @@ _KALSHI_MAKER_COEF = Decimal("0.0175")
 # Makers on that venue pay nothing. Geopolitics is 0; we do not trade it.
 POLYMARKET_SPORTS_TAKER_RATE = Decimal("0.05")
 _POLY_FEE_QUANTUM = Decimal("0.00001")
+
+# Polymarket US API taker coefficient. Makers pay nothing in this paper
+# book (the exchange's maker rebate is not modeled as a credit).
+# Through 2026-12-31 the API rebates 70% of the taker fee, so the cash
+# charge is 0.02085 * p * (1-p). After that date the full 0.0695 applies.
+POLYMARKET_US_TAKER_COEF = Decimal("0.0695")
+POLYMARKET_US_REBATE = Decimal("0.70")
+POLYMARKET_US_REBATE_THROUGH = date(2026, 12, 31)
+POLYMARKET_US_EFFECTIVE_COEF = Decimal("0.02085")
 
 # Live ``fee_multiplier`` on the public series endpoint, read 2026-12-05.
 # ``quadratic_with_maker_fees`` means the maker schedule uses the same M.
@@ -139,6 +149,46 @@ def polymarket_maker_fee(
     return 0.0
 
 
+def _as_date(when: Optional[Union[date, datetime]]) -> date:
+    if when is None:
+        return datetime.now(timezone.utc).date()
+    if isinstance(when, datetime):
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return when.astimezone(timezone.utc).date()
+    return when
+
+
+def polymarket_us_taker_rate(when: Optional[Union[date, datetime]] = None) -> float:
+    """API taker coefficient after the 2026 rebate, per share.
+
+    ``0.02085`` on dates through 2026-12-31. ``0.0695`` after that.
+    """
+    day = _as_date(when)
+    if day <= POLYMARKET_US_REBATE_THROUGH:
+        return float(POLYMARKET_US_EFFECTIVE_COEF)
+    return float(POLYMARKET_US_TAKER_COEF)
+
+
+def polymarket_us_taker_fee(
+    shares: float,
+    price: float,
+    when: Optional[Union[date, datetime]] = None,
+) -> float:
+    """``C × Θ × p × (1−p)`` for a Polymarket US API taker fill.
+
+    Θ is ``0.02085`` through 2026-12-31 (the 0.0695 coefficient with the
+    70% rebate already applied) and ``0.0695`` after that date. Rounded
+    the same way as the international sports fee.
+    """
+    return polymarket_taker_fee(shares, price, fee_rate=polymarket_us_taker_rate(when))
+
+
+def polymarket_us_maker_fee(shares: float, price: float) -> float:
+    """Resting Polymarket US paper orders pay no maker fee."""
+    return 0.0
+
+
 def taker_fee(
     venue: str,
     shares: float,
@@ -152,6 +202,8 @@ def taker_fee(
         return kalshi_taker_fee(shares, price, multiplier)
     if name == "polymarket":
         return polymarket_taker_fee(shares, price)
+    if name == "polymarket_us":
+        return polymarket_us_taker_fee(shares, price)
     return 0.0
 
 
@@ -168,4 +220,6 @@ def maker_fee(
         return kalshi_maker_fee(shares, price, multiplier)
     if name == "polymarket":
         return polymarket_maker_fee(shares, price)
+    if name == "polymarket_us":
+        return polymarket_us_maker_fee(shares, price)
     return 0.0

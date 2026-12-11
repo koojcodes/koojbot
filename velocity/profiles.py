@@ -18,20 +18,35 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Dict, Optional, Sequence, Tuple
 
-from velocity.config import SizingConfig, VelocityConfig, WindowConfig, reject_live
+from velocity.config import (
+    ScannerConfig,
+    SizingConfig,
+    VelocityConfig,
+    WindowConfig,
+    reject_live,
+    sizing_for_bankroll,
+)
 from velocity.persistence.store import (
     DAILY_SUMMARY_FILE,
     STATE_FILE,
     TRADE_LOG_FILE,
 )
 
-PROFILE_NAMES: Tuple[str, ...] = (
+# What ``--profile all`` runs. five30, halfwallet, and sniper stay loadable
+# so an old wallet can still be inspected, but they are not in the bracket.
+ACTIVE_PROFILE_NAMES: Tuple[str, ...] = (
     "every15",
+    "fade",
+    "spread_mm",
+    "venue_lag",
+)
+LEGACY_PROFILE_NAMES: Tuple[str, ...] = (
     "five30",
     "halfwallet",
     "sniper",
-    "fade",
 )
+PROFILE_NAMES: Tuple[str, ...] = ACTIVE_PROFILE_NAMES
+KNOWN_PROFILE_NAMES: Tuple[str, ...] = ACTIVE_PROFILE_NAMES + LEGACY_PROFILE_NAMES
 
 _LEGACY_FILES = (STATE_FILE, TRADE_LOG_FILE, DAILY_SUMMARY_FILE)
 _LOCKED_FIELDS = {"name", "paper_only", "description"}
@@ -86,6 +101,23 @@ class ProfileSpec:
     min_hold_seconds: float = 0.0
     max_hold_seconds: Optional[float] = None
     thesis_hold: bool = False
+    # Passive maker entries. Off on the legacy taker profiles.
+    passive_entry: bool = False
+    limit_ttl_seconds: float = 90.0
+    limit_price: str = "bid"
+    depth_cap_fraction: float = 0.10
+    near_touch: float = 0.03
+    require_ladder: bool = False
+    game_winner_only: bool = False
+    allowed_venues: Tuple[str, ...] = ()
+    category_allow: Tuple[str, ...] = ()
+    quote_both: bool = False
+    min_spread_width: Optional[float] = None
+    max_book_depth_dollars: Optional[float] = None
+    inventory_cap_pct: float = 0.0
+    flatten_before_start_seconds: float = 0.0
+    shadow: bool = False
+    lag_cents: float = 0.03
     paper_only: bool = True
 
     def __post_init__(self) -> None:
@@ -158,6 +190,26 @@ class ProfileSpec:
             )
         ):
             raise ValueError("thesis hold needs a hard max longer than the minimum hold")
+        if self.limit_ttl_seconds <= 0.0:
+            raise ValueError("limit_ttl_seconds must be positive")
+        if self.limit_price not in ("bid", "mid", "ask", "touch"):
+            raise ValueError("limit_price must be bid, mid, ask, or touch")
+        if not 0.0 < self.depth_cap_fraction <= 1.0:
+            raise ValueError("depth_cap_fraction must be in (0, 1]")
+        if self.near_touch <= 0.0:
+            raise ValueError("near_touch must be positive")
+        if self.min_spread_width is not None and self.min_spread_width <= 0.0:
+            raise ValueError("min_spread_width must be positive")
+        if self.max_book_depth_dollars is not None and self.max_book_depth_dollars <= 0.0:
+            raise ValueError("max_book_depth_dollars must be positive")
+        if not 0.0 <= self.inventory_cap_pct < 1.0:
+            raise ValueError("inventory_cap_pct must be in [0, 1)")
+        if self.flatten_before_start_seconds < 0.0:
+            raise ValueError("flatten_before_start_seconds cannot be negative")
+        if self.lag_cents <= 0.0:
+            raise ValueError("lag_cents must be positive")
+        if self.shadow and self.quote_both:
+            raise ValueError("shadow mode does not quote")
 
 
 def budget_window_start(now_ts: float, budget_seconds: float) -> float:
@@ -170,33 +222,36 @@ def budget_window_start(now_ts: float, budget_seconds: float) -> float:
 EVERY15 = ProfileSpec(
     name="every15",
     description=(
-        "At most one trade per 15-minute window, and only on a high-conviction "
-        "setup. The window is a cap, not a quota: sit out when nothing clears "
-        "the bar. A position is not sold on the soft timer while it is still "
-        "on thesis. The hard stop and a 30-minute max hold still apply."
+        "At most one trade per 15-minute window, and only the best deep "
+        "Polymarket US game winner in the 0.20-0.80 band. A standout score "
+        "is taken early; otherwise the best name of the window is taken in "
+        "the last two minutes. The entry is a passive limit at the bid that "
+        "rests up to 90 seconds and fills only when the ask crosses it. "
+        "Exit on the 15-minute timer or a 25% disaster stop."
     ),
     budget_seconds=15.0 * 60.0,
     max_entries=1,
     max_open=1,
     top_only=True,
     sizing_mode="adaptive",
-    min_score=0.85,
-    conviction=True,
-    min_book_depth_dollars=5_000.0,
-    min_volume_dollars=10_000.0,
-    max_spread=0.025,
-    min_abs_velocity=0.01,
-    max_quote_age_seconds=45.0,
-    max_move_age_seconds=180.0,
-    min_entry_price=0.10,
-    max_entry_price=0.90,
-    momentum_lookback_seconds=180.0,
-    momentum_min_move=0.03,
-    momentum_min_points=3,
-    momentum_min_span_seconds=60.0,
-    min_hold_seconds=90.0,
-    max_hold_seconds=30.0 * 60.0,
-    thesis_hold=True,
+    defer_for_best=True,
+    immediate_score=0.80,
+    commit_tail_seconds=120.0,
+    hard_stop_fraction=0.25,
+    use_reversal_exit=False,
+    hold_seconds=15.0 * 60.0,
+    min_book_depth_dollars=1_000.0,
+    min_volume_dollars=0.0,
+    max_spread=0.06,
+    min_entry_price=0.20,
+    max_entry_price=0.80,
+    passive_entry=True,
+    limit_ttl_seconds=90.0,
+    limit_price="bid",
+    depth_cap_fraction=0.10,
+    require_ladder=True,
+    game_winner_only=True,
+    allowed_venues=("polymarket_us",),
 )
 
 FIVE30 = ProfileSpec(
@@ -254,8 +309,10 @@ SNIPER = ProfileSpec(
 FADE = ProfileSpec(
     name="fade",
     description=(
-        "When a market jumps past the move threshold, take the other side. "
-        "Exit on a partial retrace, a hard stop, a momentum turn, or the hold."
+        "When a Polymarket US game winner jumps, rest a limit on the other "
+        "side and fill only if the opposite quote crosses it. Real book "
+        "depth only. Exit on a partial retrace, the 15-minute timer, or a "
+        "25% disaster stop."
     ),
     budget_seconds=15.0 * 60.0,
     max_entries=1,
@@ -266,11 +323,74 @@ FADE = ProfileSpec(
     fade_lookback_seconds=180.0,
     fade_retrace_fraction=0.40,
     hold_seconds=15.0 * 60.0,
-    use_reversal_exit=True,
+    hard_stop_fraction=0.25,
+    use_reversal_exit=False,
+    passive_entry=True,
+    limit_ttl_seconds=90.0,
+    limit_price="bid",
+    depth_cap_fraction=0.10,
+    require_ladder=True,
+    game_winner_only=True,
+    allowed_venues=("polymarket_us",),
+    min_book_depth_dollars=250.0,
+    min_entry_price=0.10,
+    max_entry_price=0.90,
+)
+
+SPREAD_MM = ProfileSpec(
+    name="spread_mm",
+    description=(
+        "Quote both sides with paper limits on mid-liquidity Polymarket US "
+        "books that are at least 2 cents wide, college basketball and UFC "
+        "game winners. Inventory is capped. Flatten before tip-off."
+    ),
+    budget_seconds=15.0 * 60.0,
+    max_entries=20,
+    max_open=1,
+    hard_stop_fraction=0.25,
+    use_reversal_exit=False,
+    passive_entry=True,
+    limit_ttl_seconds=90.0,
+    limit_price="bid",
+    depth_cap_fraction=0.10,
+    require_ladder=True,
+    game_winner_only=True,
+    allowed_venues=("polymarket_us",),
+    category_allow=("ncaab", "ncaamb", "cbb", "college", "ufc", "mma"),
+    quote_both=True,
+    min_spread_width=0.02,
+    min_book_depth_dollars=200.0,
+    max_book_depth_dollars=8_000.0,
+    inventory_cap_pct=0.10,
+    flatten_before_start_seconds=180.0,
+    min_entry_price=0.15,
+    max_entry_price=0.85,
+)
+
+VENUE_LAG = ProfileSpec(
+    name="venue_lag",
+    description=(
+        "Shadow mode. Read Kalshi, and any other reference book, without "
+        "placing an order. When Polymarket US lags a 3 cent move, log a "
+        "hypothetical resting maker entry and its later markout."
+    ),
+    budget_seconds=15.0 * 60.0,
+    max_entries=20,
+    max_open=20,
+    hard_stop_fraction=0.25,
+    use_reversal_exit=False,
+    passive_entry=True,
+    limit_ttl_seconds=120.0,
+    limit_price="bid",
+    require_ladder=True,
+    allowed_venues=("polymarket_us",),
+    shadow=True,
+    lag_cents=0.03,
 )
 
 PROFILES: Dict[str, ProfileSpec] = {
-    spec.name: spec for spec in (EVERY15, FIVE30, HALFWALLET, SNIPER, FADE)
+    spec.name: spec
+    for spec in (EVERY15, FADE, SPREAD_MM, VENUE_LAG, FIVE30, HALFWALLET, SNIPER)
 }
 
 
@@ -290,14 +410,38 @@ def all_profiles() -> Tuple[ProfileSpec, ...]:
     return tuple(PROFILES[name] for name in PROFILE_NAMES)
 
 
-def velocity_config_for(spec: ProfileSpec) -> VelocityConfig:
-    """Paper config whose caps and exits match the profile."""
-    sizing = SizingConfig(max_position_pct=spec.max_position_pct)
+def velocity_config_for(
+    spec: ProfileSpec,
+    bankroll: Optional[float] = None,
+) -> VelocityConfig:
+    """Paper config whose caps and exits match the profile.
+
+    ``bankroll`` scales the stake, floor, and halve point from the $50
+    baseline. Omit it to keep the $50 sizing defaults.
+    """
+    if bankroll is None:
+        sizing = SizingConfig(max_position_pct=spec.max_position_pct)
+    else:
+        sizing = sizing_for_bankroll(bankroll, max_position_pct=spec.max_position_pct)
     window = WindowConfig(
         hard_stop_fraction=spec.hard_stop_fraction,
         retrace_threshold=spec.retrace_threshold,
     )
-    return VelocityConfig(sizing=sizing, window=window, paper_only=True)
+    scanner_overrides = {}
+    if spec.passive_entry or spec.quote_both or spec.shadow or spec.require_ladder:
+        # US books often report volume as 0. Depth, not that field, is the gate.
+        scanner_overrides["min_volume_dollars"] = 0.0
+        if spec.min_book_depth_dollars > 0.0:
+            scanner_overrides["min_book_depth_dollars"] = spec.min_book_depth_dollars
+        if spec.quote_both or spec.shadow:
+            scanner_overrides["min_abs_velocity"] = 0.0
+    scanner = ScannerConfig(**scanner_overrides) if scanner_overrides else ScannerConfig()
+    return VelocityConfig(
+        sizing=sizing,
+        window=window,
+        scanner=scanner,
+        paper_only=True,
+    )
 
 
 def _overlay(spec: ProfileSpec, data: dict) -> ProfileSpec:
@@ -370,7 +514,7 @@ def migrate_legacy_state(root: Path, profile: str = "every15") -> bool:
 
 
 def profile_names(selected: Optional[Sequence[str]] = None) -> Tuple[str, ...]:
-    """Resolve ``None`` or ``all`` to the five names, or one explicit name."""
+    """Resolve ``None`` or ``all`` to the active lineup, or one explicit name."""
     if selected is None:
         return PROFILE_NAMES
     names = []

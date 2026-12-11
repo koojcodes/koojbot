@@ -24,6 +24,8 @@ UNKNOWN_VISIBLE_SHARES = 25.0
 MIN_TICK = 0.01
 MAX_PENALTY_PER_SHARE = 0.25
 MIN_SPREAD = 0.01
+NEAR_TOUCH = 0.03
+DEPTH_CAP_FRACTION = 0.10
 _PRICE_FLOOR = 0.01
 _PRICE_CAP = 0.99
 
@@ -127,6 +129,80 @@ def shares_for_spend(budget: float, price: float, fee_for: FeeFn) -> float:
     return shares
 
 
+def _level_pairs(levels: Sequence[BookLevel]) -> List[Tuple[float, float]]:
+    return [
+        (float(level.price), float(level.size))
+        for level in levels
+        if level.size > 0.0 and 0.0 < level.price < 1.0
+    ]
+
+
+def has_real_ladder(book: TopOfBook) -> bool:
+    """True when either side has a displayed price level, not a bare touch."""
+    return bool(_level_pairs(book.bids) or _level_pairs(book.asks))
+
+
+def near_touch_shares(book: TopOfBook, side: str, band: float = NEAR_TOUCH) -> float:
+    """Shares sitting within ``band`` of the top of ``side`` (``bid`` or ``ask``)."""
+    if side not in ("bid", "ask"):
+        raise ValueError("side must be bid or ask")
+    if side == "bid":
+        touch = book.best_bid
+        levels = _level_pairs(book.bids)
+    else:
+        touch = book.best_ask
+        levels = _level_pairs(book.asks)
+    if touch is None or touch <= 0.0:
+        return 0.0
+    total = 0.0
+    for price, size in levels:
+        if abs(price - float(touch)) <= band + 1e-9:
+            total += size
+    return total
+
+
+def near_touch_dollars(book: TopOfBook, side: str, band: float = NEAR_TOUCH) -> float:
+    """Dollar value of the near-touch ladder on ``side``."""
+    if side not in ("bid", "ask"):
+        raise ValueError("side must be bid or ask")
+    if side == "bid":
+        touch = book.best_bid
+        levels = _level_pairs(book.bids)
+    else:
+        touch = book.best_ask
+        levels = _level_pairs(book.asks)
+    if touch is None or touch <= 0.0:
+        return 0.0
+    total = 0.0
+    for price, size in levels:
+        if abs(price - float(touch)) <= band + 1e-9:
+            total += price * size
+    return total
+
+
+def depth_capped_shares(
+    book: TopOfBook,
+    side: str,
+    requested: float,
+    fraction: float = DEPTH_CAP_FRACTION,
+    band: float = NEAR_TOUCH,
+) -> float:
+    """Cap ``requested`` at ``fraction`` of the near-touch ladder.
+
+    ``side`` is ``bid`` for a buy and ``ask`` for a sell. No ladder means
+    the cap is zero so the caller skips the market instead of inventing size.
+    """
+    if requested <= 0.0 or fraction <= 0.0:
+        return 0.0
+    visible = near_touch_shares(book, side, band)
+    if visible <= 0.0:
+        return 0.0
+    capped = visible * fraction
+    if requested < capped:
+        return requested
+    return capped
+
+
 def plan_fill(
     book: TopOfBook,
     side: str,
@@ -134,6 +210,7 @@ def plan_fill(
     budget: Optional[float] = None,
     fee_for: Optional[FeeFn] = None,
     share_cap: Optional[float] = None,
+    allow_penalty: bool = True,
 ) -> FillPlan:
     """Plan one aggressive paper fill.
 
@@ -165,6 +242,14 @@ def plan_fill(
 
     if levels and visible + 1e-9 >= target:
         return _from_walk(side, levels, target, budget, charge, touch, visible, spread)
+    if not allow_penalty:
+        return FillPlan(
+            accepted=False,
+            reason="no_ladder",
+            touch=touch,
+            visible_shares=visible,
+            spread=spread,
+        )
     return _from_penalty(side, target, budget, charge, touch, visible, spread, share_cap)
 
 

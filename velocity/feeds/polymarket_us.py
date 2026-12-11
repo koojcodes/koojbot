@@ -25,7 +25,8 @@ except ImportError:
 from velocity.feeds.base import FeedNotWired
 from velocity.feeds.http import get_json
 from velocity.feeds.quotes import swing_estimates, velocity_from_points
-from velocity.models import MarketCandidate, TopOfBook
+from velocity.models import BookLevel, MarketCandidate, TopOfBook
+from velocity.paper_broker.impact import NEAR_TOUCH, near_touch_dollars, near_touch_shares
 
 GATEWAY_URL = "https://gateway.polymarket.us"
 VENUE = "polymarket_us"
@@ -40,11 +41,93 @@ _SPORT_TYPES = {
     "sports_market_type_spread",
     "sports_market_type_total",
 }
+# Game-winner types the US gateway sends. Props and futures stay out.
+_WINNER_SUFFIXES = (
+    "_team_full_game_winner",
+    "_team_full_time_winner",
+    "_fight_winner",
+    "_match_winner",
+)
+GAME_WINNER_QUERY_TYPES = (
+    "moneyline",
+    "basketball_team_full_game_winner",
+    "football_team_full_game_winner",
+    "baseball_team_full_game_winner",
+    "hockey_team_full_game_winner",
+    "soccer_team_full_time_winner",
+    "ufc_fight_winner",
+    "boxing_match_winner",
+    "lacrosse_team_full_game_winner",
+)
 _OPEN = "MARKET_STATUS_OPEN"
 MIN_PRICE = 0.05
 MAX_PRICE = 0.95
 ENRICH_LIMIT = 8
 DEFAULT_TIMEOUT = 12.0
+EVENT_LIMIT = 50
+# Keep games that are live, dated today, or starting/ending inside this window.
+_LOOKBACK_SECONDS = 6.0 * 60.0 * 60.0
+_AHEAD_SECONDS = 36.0 * 60.0 * 60.0
+
+
+def accepts_market_type(kind: Optional[str]) -> bool:
+    """True for game winners and the older moneyline/spread/total labels.
+
+    An empty type is kept so a payload that never labeled the market still
+    parses. Props and futures are rejected. ``*_team_full_game_winner`` and
+    ``moneyline`` are accepted.
+    """
+    if not isinstance(kind, str) or not kind.strip():
+        return True
+    text = kind.strip().lower()
+    if text in _SPORT_TYPES or "moneyline" in text:
+        return True
+    if "prop" in text or "future" in text:
+        return False
+    if text.endswith(_WINNER_SUFFIXES) or text in ("winner", "game_winner", "full_game_winner"):
+        return True
+    return False
+
+
+def is_game_winner_type(kind: Optional[str]) -> bool:
+    """True only for winner markets, not spreads, totals, props, or futures."""
+    if not isinstance(kind, str) or not kind.strip():
+        return False
+    text = kind.strip().lower()
+    if "prop" in text or "future" in text or "spread" in text or "total" in text:
+        return False
+    if "moneyline" in text or text.endswith(_WINNER_SUFFIXES):
+        return True
+    return text in ("winner", "game_winner", "full_game_winner")
+
+
+def event_query_params(now: datetime) -> Dict[str, Any]:
+    """Query today's sports games, not the first page of long-dated futures.
+
+    The bare ``/v1/events?limit=20`` list leads with season futures. This
+    asks for the UTC calendar date, soonest start first, and the game-winner
+    market types.
+    """
+    day = now.astimezone(timezone.utc).date().isoformat()
+    return {
+        "active": "true",
+        "closed": "false",
+        "ended": "false",
+        "categories": "sports",
+        "eventDate": day,
+        "orderBy": "startTime",
+        "orderDirection": "asc",
+        "limit": EVENT_LIMIT,
+        "sportsMarketTypes": list(GAME_WINNER_QUERY_TYPES),
+    }
+
+
+def live_event_query_params(now: datetime) -> Dict[str, Any]:
+    """In-progress games, including ones whose event date is already yesterday."""
+    params = event_query_params(now)
+    params.pop("eventDate", None)
+    params["live"] = "true"
+    return params
 
 
 def _as_float(value: Any) -> Optional[float]:
@@ -93,6 +176,23 @@ class _Pending:
     is_live: bool
     seconds_to_resolution: Optional[float]
     move_at: Optional[float]
+    market_type: str = ""
+    seconds_to_start: Optional[float] = None
+    bids: Tuple[Tuple[float, float], ...] = ()
+    asks: Tuple[Tuple[float, float], ...] = ()
+
+
+def _market_type(market: Dict[str, Any]) -> str:
+    for key in (
+        "sportsMarketType",
+        "marketSportType",
+        "market_sport_type",
+        "sportsMarketTypeV2",
+    ):
+        value = market.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 def _keep_market(market: Dict[str, Any]) -> bool:
@@ -101,12 +201,41 @@ def _keep_market(market: Dict[str, Any]) -> bool:
     status = market.get("status")
     if isinstance(status, str) and status and status != _OPEN:
         return False
-    kind = market.get("sportsMarketType")
-    if isinstance(kind, str) and kind.strip():
-        if kind.strip().lower() not in _SPORT_TYPES:
-            return False
+    if not accepts_market_type(_market_type(market)):
+        return False
     slug = market.get("slug")
     return isinstance(slug, str) and bool(_SLUG.match(slug))
+
+
+def _near_term(event: Dict[str, Any], market: Dict[str, Any], now: datetime) -> bool:
+    """Live, today's card, or a start/end inside the near window.
+
+    A payload with no dates at all is kept so recorded fixtures still parse.
+    A contract that ends months out, and is not live and not dated today,
+    is a long-dated future and is dropped.
+    """
+    if event.get("live") or market.get("live"):
+        return True
+    event_date = event.get("eventDate") or market.get("eventDate") or ""
+    if isinstance(event_date, str) and event_date[:10] == now.astimezone(timezone.utc).date().isoformat():
+        return True
+    start = _parse_time(
+        event.get("startTime")
+        or event.get("startDate")
+        or market.get("startTime")
+        or market.get("startDate")
+        or market.get("gameStartTime")
+    )
+    end = _parse_time(market.get("endDate") or event.get("endDate"))
+    if start is None and end is None and not event_date:
+        return True
+    for stamp in (start, end):
+        if stamp is None:
+            continue
+        delta = (stamp - now).total_seconds()
+        if -_LOOKBACK_SECONDS <= delta <= _AHEAD_SECONDS:
+            return True
+    return False
 
 
 def _pending_from_market(
@@ -116,6 +245,8 @@ def _pending_from_market(
 ) -> Optional[_Pending]:
     if not _keep_market(market):
         return None
+    if not _near_term(event, market, now):
+        return None
     slug = str(market.get("slug"))
     bid = _quote(market, "bestBidQuote", "bestBid") or 0.0
     ask = _quote(market, "bestAskQuote", "bestAsk") or 0.0
@@ -124,11 +255,23 @@ def _pending_from_market(
     if bid <= 0.0 or bid >= ask:
         bid = max(0.01, ask - 0.01)
     end = _parse_time(market.get("endDate") or event.get("endDate"))
+    start = _parse_time(
+        event.get("startTime")
+        or event.get("startDate")
+        or market.get("startTime")
+        or market.get("startDate")
+        or market.get("gameStartTime")
+    )
     seconds: Optional[float]
     if end is None:
         seconds = None
     else:
         seconds = (end - now).total_seconds()
+    to_start: Optional[float]
+    if start is None:
+        to_start = None
+    else:
+        to_start = (start - now).total_seconds()
     volume_shares = _as_float(market.get("volume24hr"))
     if volume_shares is None:
         volume_shares = _as_float(market.get("volume")) or 0.0
@@ -148,6 +291,8 @@ def _pending_from_market(
         is_live=bool(event.get("live") or market.get("live")),
         seconds_to_resolution=seconds,
         move_at=None,
+        market_type=_market_type(market),
+        seconds_to_start=to_start,
     )
 
 
@@ -180,30 +325,69 @@ def parse_sports_payload(payload: Any, now: Optional[datetime] = None) -> List[_
     return found
 
 
+def _ladder(levels: Any) -> List[Tuple[float, float]]:
+    found: List[Tuple[float, float]] = []
+    if not isinstance(levels, list):
+        return found
+    for level in levels:
+        if not isinstance(level, dict):
+            continue
+        price = _as_float(level.get("px") if "px" in level else level.get("price"))
+        qty = _as_float(level.get("qty") if "qty" in level else level.get("size")) or 0.0
+        if price is None or price <= 0.0 or qty <= 0.0:
+            continue
+        found.append((price, qty))
+    return found
+
+
 def book_from_bbo(payload: Any) -> Optional[TopOfBook]:
-    """Best bid and ask from a public ``/bbo`` or ``/book`` body."""
+    """Best bid and ask, plus the visible ladder, from a public book body.
+
+    Size on each side is the shares within 3 cents of the touch when a
+    ladder is present. A zero ``bidDepth`` does not hide that ladder.
+    """
     if not isinstance(payload, dict):
         return None
     data = payload.get("marketData") if isinstance(payload.get("marketData"), dict) else payload
     if not isinstance(data, dict):
         return None
+    bid_levels = _ladder(data.get("bids"))
+    ask_levels = _ladder(data.get("offers") or data.get("asks"))
     bid = _quote(data, "bestBid", "bestBidQuote")
     ask = _quote(data, "bestAsk", "bestAskQuote")
-    bid_size = _as_float(data.get("bidDepth")) or 0.0
-    ask_size = _as_float(data.get("askDepth")) or 0.0
-    if bid is None and ask is None:
-        bids = data.get("bids") or []
-        offers = data.get("offers") or data.get("asks") or []
-        bid, bid_size = _best_level(bids, high=True)
-        ask, ask_size = _best_level(offers, high=False)
+    if bid_levels:
+        bid = max(price for price, _size in bid_levels)
+    if ask_levels:
+        ask = min(price for price, _size in ask_levels)
+    quoted_bid = _as_float(data.get("bidDepth")) or 0.0
+    quoted_ask = _as_float(data.get("askDepth")) or 0.0
+    if not bid_levels and bid and bid > 0.0 and quoted_bid > 0.0:
+        bid_levels = [(bid, quoted_bid)]
+    if not ask_levels and ask and ask > 0.0 and quoted_ask > 0.0:
+        ask_levels = [(ask, quoted_ask)]
     if (bid is None or bid <= 0.0) and (ask is None or ask <= 0.0):
         return None
-    return TopOfBook(
+    book = TopOfBook(
         best_bid=bid if bid and bid > 0.0 else None,
         best_ask=ask if ask and ask > 0.0 else None,
-        bid_size=max(0.0, bid_size),
-        ask_size=max(0.0, ask_size),
+        bid_size=0.0,
+        ask_size=0.0,
+        bids=tuple(BookLevel(price, size) for price, size in sorted(bid_levels, key=lambda item: -item[0])),
+        asks=tuple(BookLevel(price, size) for price, size in sorted(ask_levels, key=lambda item: item[0])),
     )
+    return TopOfBook(
+        best_bid=book.best_bid,
+        best_ask=book.best_ask,
+        bid_size=near_touch_shares_of(book, "bid"),
+        ask_size=near_touch_shares_of(book, "ask"),
+        bids=book.bids,
+        asks=book.asks,
+    )
+
+
+def near_touch_shares_of(book: TopOfBook, side: str) -> float:
+    """Shares within 3 cents of the touch."""
+    return near_touch_shares(book, side, NEAR_TOUCH)
 
 
 def _best_level(levels: Any, high: bool) -> Tuple[Optional[float], float]:
@@ -231,9 +415,11 @@ def apply_bbo(pending: _Pending, payload: Any) -> None:
     if book.best_bid is not None and book.best_bid > 0.0:
         pending.bid = book.best_bid
         pending.bid_size = book.bid_size
+        pending.bids = tuple((level.price, level.size) for level in book.bids)
     if book.best_ask is not None and book.best_ask > 0.0:
         pending.ask = book.best_ask
         pending.ask_size = book.ask_size
+        pending.asks = tuple((level.price, level.size) for level in book.asks)
 
 
 def apply_history(pending: _Pending, payload: Any, now_ts: float) -> None:
@@ -256,12 +442,31 @@ def apply_history(pending: _Pending, payload: Any, now_ts: float) -> None:
         pending.move_at = last_ts
 
 
+def _as_book(pending: _Pending) -> TopOfBook:
+    return TopOfBook(
+        best_bid=pending.bid if pending.bid > 0.0 else None,
+        best_ask=pending.ask if pending.ask > 0.0 else None,
+        bid_size=pending.bid_size,
+        ask_size=pending.ask_size,
+        bids=tuple(BookLevel(price, size) for price, size in pending.bids),
+        asks=tuple(BookLevel(price, size) for price, size in pending.asks),
+    )
+
+
 def to_candidate(pending: _Pending) -> MarketCandidate:
     hit, expected = swing_estimates(pending.ask, pending.velocity, pending.is_live)
-    bid_size = pending.bid_size
-    ask_size = pending.ask_size
-    bid_depth = pending.bid * bid_size if bid_size > 0.0 else 0.0
-    ask_depth = pending.ask * ask_size if ask_size > 0.0 else 0.0
+    book = _as_book(pending)
+    bid_depth = near_touch_dollars(book, "bid", NEAR_TOUCH)
+    ask_depth = near_touch_dollars(book, "ask", NEAR_TOUCH)
+    if bid_depth <= 0.0 and pending.bid_size > 0.0 and pending.bid > 0.0:
+        bid_depth = pending.bid * pending.bid_size
+    if ask_depth <= 0.0 and pending.ask_size > 0.0 and pending.ask > 0.0:
+        ask_depth = pending.ask * pending.ask_size
+    volume = pending.volume
+    visible = bid_depth + ask_depth
+    # A zeroed volume field must not hide a book that actually shows size.
+    if volume <= 0.0 and visible > 0.0:
+        volume = visible
     return MarketCandidate(
         market_id=pending.market_id,
         venue=VENUE,
@@ -269,20 +474,17 @@ def to_candidate(pending: _Pending) -> MarketCandidate:
         category=pending.category,
         bid_depth_dollars=bid_depth,
         ask_depth_dollars=ask_depth,
-        volume_dollars=pending.volume,
+        volume_dollars=volume,
         price_velocity=pending.velocity,
         last_update_age_seconds=1.0,
         seconds_to_resolution=pending.seconds_to_resolution,
         is_live=pending.is_live,
         hit_probability=hit,
         expected_return=expected,
-        book=TopOfBook(
-            best_bid=pending.bid if pending.bid > 0.0 else None,
-            best_ask=pending.ask if pending.ask > 0.0 else None,
-            bid_size=bid_size,
-            ask_size=ask_size,
-        ),
+        book=book,
         move_at=pending.move_at,
+        market_type=pending.market_type,
+        seconds_to_start=pending.seconds_to_start,
     )
 
 
@@ -342,17 +544,25 @@ class PolymarketUSMarketFeed:
         """Sports candidates from the public gateway. Does not send orders."""
         if now is None:
             now = datetime.now(timezone.utc)
-        payload = await self._get(
-            "/v1/events",
-            params={
-                "active": "true",
-                "closed": "false",
-                "categories": "sports",
-                "limit": 20,
-            },
+        today, live = await asyncio.gather(
+            self._get("/v1/events", params=event_query_params(now)),
+            self._get("/v1/events", params=live_event_query_params(now)),
         )
-        pending = parse_sports_payload(payload, now)
-        pending.sort(key=lambda item: (not item.is_live, -item.volume, item.market_id))
+        pending = parse_sports_payload(today, now)
+        seen = {item.market_id for item in pending}
+        for item in parse_sports_payload(live, now):
+            if item.market_id in seen:
+                continue
+            seen.add(item.market_id)
+            pending.append(item)
+        pending.sort(
+            key=lambda item: (
+                not item.is_live,
+                item.seconds_to_start if item.seconds_to_start is not None else 1e12,
+                -item.volume,
+                item.market_id,
+            )
+        )
         pending = pending[: max(0, limit)]
         now_ts = now.timestamp()
         await asyncio.gather(*[self._enrich(item, now_ts) for item in pending])

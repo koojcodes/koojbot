@@ -59,6 +59,10 @@ class MarketCandidate:
     book: TopOfBook
     # Unix seconds of the print that completed the move. None when unknown.
     move_at: Optional[float] = None
+    # Polymarket US sportsMarketType, when the feed has one.
+    market_type: str = ""
+    # Seconds until the game starts. None when the feed did not say.
+    seconds_to_start: Optional[float] = None
 
 
 @dataclass(frozen=True)

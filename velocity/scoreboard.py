@@ -61,7 +61,13 @@ def _drawdown(nets: Sequence[float], start: float) -> tuple:
 
 
 def score_state(name: str, state: Optional[PaperState], start: float = STARTING_BANKROLL) -> ProfileScore:
-    """Score one wallet. A missing state is a fresh $50 account."""
+    """Score one wallet. A missing state is a fresh $50 account.
+
+    A wallet that recorded ``starting_bankroll`` (the ``--bankroll`` run)
+    is scored against that figure. Older files leave it at 0 and stay on $50.
+    """
+    if state is not None and state.starting_bankroll > 0.0:
+        start = state.starting_bankroll
     if state is None:
         return ProfileScore(
             profile=name,

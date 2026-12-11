@@ -34,7 +34,7 @@ from velocity.live.mode import (
     write_halt,
     write_mode,
 )
-from velocity.profiles import PROFILE_NAMES, get_profile
+from velocity.profiles import KNOWN_PROFILE_NAMES, get_profile
 
 log = logging.getLogger("velocity.live")
 
@@ -108,7 +108,7 @@ def format_status(root: Path, profile: Optional[str] = None) -> str:
         get_profile(profile)
         names: Sequence[str] = (profile,)
     else:
-        names = PROFILE_NAMES
+        names = KNOWN_PROFILE_NAMES
     limits = load_limits(root)
     lines = [
         "Venue: polymarket_us",
@@ -157,7 +157,7 @@ def kill_live(
     after the closes, so the flatten itself is not blocked by that file.
     """
     if all_profiles:
-        names: Tuple[str, ...] = PROFILE_NAMES
+        names: Tuple[str, ...] = KNOWN_PROFILE_NAMES
     else:
         if not profile:
             return CommandResult(False, "name a profile or pass --all", 2)

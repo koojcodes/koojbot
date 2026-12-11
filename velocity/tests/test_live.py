@@ -234,6 +234,48 @@ class GateTests(unittest.TestCase):
             self.assertTrue(result.message.startswith("sniper: drawdown "))
             self.assertNotIn("trades", result.message)
 
+    def test_drawdown_uses_the_profile_starting_bankroll(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            small = [_trade(1.0, "2026-12-01") for _ in range(10)]
+            small.extend(_trade(1.0, "2026-12-02") for _ in range(10))
+            small.extend(_trade(1.0, "2026-12-03") for _ in range(9))
+            small.append(_trade(-20.0, "2026-12-03"))
+            folder = root / "fade"
+            folder.mkdir(parents=True)
+            (folder / "paper_state.json").write_text(
+                json.dumps(
+                    {
+                        "trade_history": small,
+                        "bankroll": 509.0,
+                        "starting_bankroll": 500.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            quiet = evaluate(root, "fade")
+            self.assertTrue(quiet.allowed)
+            self.assertLess(quiet.drawdown_pct, 0.20)
+
+            steep = [_trade(10.0, "2026-12-01") for _ in range(10)]
+            steep.extend(_trade(10.0, "2026-12-02") for _ in range(10))
+            steep.extend(_trade(10.0, "2026-12-03") for _ in range(9))
+            steep.append(_trade(-200.0, "2026-12-03"))
+            (folder / "paper_state.json").write_text(
+                json.dumps(
+                    {
+                        "trade_history": steep,
+                        "bankroll": 590.0,
+                        "starting_bankroll": 500.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            blocked = evaluate(root, "fade")
+            self.assertFalse(blocked.allowed)
+            self.assertGreater(blocked.net_pnl, 0.0)
+            self.assertGreater(blocked.drawdown_pct, 0.20)
+
     def test_overlay_can_only_tighten(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -781,6 +823,121 @@ class UsBookTests(unittest.TestCase):
         self.assertEqual(GATEWAY_URL, "https://gateway.polymarket.us")
         self.assertNotIn("api.polymarket.us", GATEWAY_URL)
 
+    def test_today_games_and_winner_types_replace_long_dated_futures(self) -> None:
+        from velocity.feeds.polymarket_us import (
+            accepts_market_type,
+            event_query_params,
+            is_game_winner_type,
+            live_event_query_params,
+            parse_sports_payload,
+        )
+
+        self.assertTrue(accepts_market_type("basketball_team_full_game_winner"))
+        self.assertTrue(accepts_market_type("moneyline"))
+        self.assertTrue(is_game_winner_type("ufc_fight_winner"))
+        self.assertFalse(accepts_market_type("SPORTS_MARKET_TYPE_PROP"))
+        self.assertFalse(is_game_winner_type("basketball_point_spread"))
+        params = event_query_params(WHEN)
+        self.assertEqual(params["eventDate"], "2026-12-05")
+        self.assertEqual(params["orderBy"], "startTime")
+        self.assertEqual(params["orderDirection"], "asc")
+        self.assertGreater(params["limit"], 20)
+        self.assertIn("basketball_team_full_game_winner", params["sportsMarketTypes"])
+        live = live_event_query_params(WHEN)
+        self.assertNotIn("eventDate", live)
+        self.assertEqual(live["live"], "true")
+
+        pending = parse_sports_payload(
+            {
+                "events": [
+                    {
+                        "title": "2027 championship",
+                        "live": False,
+                        "active": True,
+                        "endDate": "2027-06-01T00:00:00Z",
+                        "markets": [
+                            {
+                                "slug": "aec-nba-futures",
+                                "active": True,
+                                "sportsMarketType": "basketball_team_full_game_winner",
+                                "bestBidQuote": {"value": "0.20", "currency": "USD"},
+                                "bestAskQuote": {"value": "0.22", "currency": "USD"},
+                                "endDate": "2027-06-01T00:00:00Z",
+                            }
+                        ],
+                    },
+                    {
+                        "title": "Lakers at Celtics",
+                        "live": False,
+                        "active": True,
+                        "eventDate": "2026-12-05",
+                        "startTime": "2026-12-05T23:00:00Z",
+                        "markets": [
+                            {
+                                "slug": "aec-nba-today",
+                                "question": "Lakers vs Celtics",
+                                "active": True,
+                                "sportsMarketType": "basketball_team_full_game_winner",
+                                "bestBidQuote": {"value": "0.40", "currency": "USD"},
+                                "bestAskQuote": {"value": "0.44", "currency": "USD"},
+                                "eventDate": "2026-12-05",
+                            }
+                        ],
+                    },
+                ]
+            },
+            WHEN,
+        )
+        self.assertEqual([item.market_id for item in pending], ["aec-nba-today"])
+        self.assertEqual(pending[0].market_type, "basketball_team_full_game_winner")
+
+    def test_near_touch_ladder_replaces_a_zero_volume_field(self) -> None:
+        from velocity.feeds.polymarket_us import apply_bbo, parse_sports_payload, to_candidate
+
+        pending = parse_sports_payload(
+            {
+                "events": [
+                    {
+                        "title": "Lakers at Celtics",
+                        "live": True,
+                        "active": True,
+                        "markets": [
+                            {
+                                "slug": "aec-nba-ladder",
+                                "active": True,
+                                "sportsMarketType": "basketball_team_full_game_winner",
+                                "bestBidQuote": {"value": "0.40", "currency": "USD"},
+                                "bestAskQuote": {"value": "0.44", "currency": "USD"},
+                                "volume24hr": 0,
+                            }
+                        ],
+                    }
+                ]
+            },
+            WHEN,
+        )
+        apply_bbo(
+            pending[0],
+            {
+                "bids": [
+                    {"px": "0.40", "qty": "100"},
+                    {"px": "0.38", "qty": "50"},
+                    {"px": "0.36", "qty": "500"},
+                ],
+                "asks": [{"px": "0.44", "qty": "80"}],
+            },
+        )
+        candidate = to_candidate(pending[0])
+        self.assertAlmostEqual(candidate.book.bid_size, 150.0)
+        self.assertAlmostEqual(candidate.book.ask_size, 80.0)
+        self.assertAlmostEqual(candidate.bid_depth_dollars, 0.40 * 100 + 0.38 * 50)
+        self.assertAlmostEqual(candidate.ask_depth_dollars, 0.44 * 80)
+        self.assertGreater(candidate.volume_dollars, 0.0)
+        self.assertAlmostEqual(
+            candidate.volume_dollars,
+            candidate.bid_depth_dollars + candidate.ask_depth_dollars,
+        )
+
 
 class SecretTests(unittest.TestCase):
     def test_secret_never_enters_the_payload_or_the_log(self) -> None:
@@ -1021,7 +1178,7 @@ class CommandTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write_mode(root, "sniper", "live", "enable")
+            write_mode(root, "fade", "live", "enable")
             seen = {}
 
             async def fake_run(engines, poll_interval=30.0, max_cycles=None):
@@ -1033,10 +1190,17 @@ class CommandTests(unittest.TestCase):
             with patch("velocity.engine.runner.run_profiles", fake_run):
                 code = main(["run", "--live", "--profile", "all", "--state-dir", tmp])
             self.assertEqual(code, 0)
-            self.assertEqual(seen["flags"]["sniper"], (True, True))
-            for name in ("every15", "five30", "halfwallet", "fade"):
+            self.assertEqual(
+                set(seen["flags"]),
+                {"every15", "fade", "spread_mm", "venue_lag"},
+            )
+            self.assertEqual(seen["flags"]["fade"], (True, True))
+            for name in ("every15", "spread_mm", "venue_lag"):
                 self.assertEqual(seen["flags"][name], (False, False))
-            self.assertTrue(is_live(root, "sniper"))
+            self.assertNotIn("sniper", seen["flags"])
+            self.assertNotIn("five30", seen["flags"])
+            self.assertNotIn("halfwallet", seen["flags"])
+            self.assertTrue(is_live(root, "fade"))
 
     def test_cli_kill_flatten_flag_is_forwarded(self) -> None:
         from velocity.__main__ import main
