@@ -13,6 +13,9 @@ Usage:
     python -m velocity live enable sniper
     python -m velocity live kill --all
     python -m velocity live kill sniper --flatten
+    python -m velocity run --once --profile btc15m_lead
+    python -m velocity arb-scan --once
+    python -m velocity arb-scan --loop
 """
 
 from __future__ import annotations
@@ -108,6 +111,18 @@ def _run_loop(args: argparse.Namespace) -> int:
         return 2
 
     root = _state_root(args)
+    if "btc15m_lead" in names:
+        if names != ("btc15m_lead",):
+            print("btc15m_lead runs on its own. It is not part of --profile all.")
+            return 2
+        if getattr(args, "live", False):
+            print("btc15m_lead is paper-only. Refusing to start.")
+            return 2
+        if getattr(args, "reset", False):
+            from velocity.persistence.store import archive_profile_state
+
+            archive_profile_state(root / "btc15m_lead")
+        return _run_btc15m(args, root)
     allow_live = bool(getattr(args, "live", False))
     if allow_live:
         from velocity.live.mode import is_live
@@ -188,6 +203,11 @@ def _show_status(args: argparse.Namespace) -> int:
         return 2
 
     root = _state_root(args)
+    if names == ("btc15m_lead",):
+        from velocity.signals.btc15m_lead import format_status
+
+        print(format_status(root / "btc15m_lead"))
+        return 0
     migrate_legacy_state(root)
     state = load_state(root / names[0])
 
@@ -320,7 +340,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--profile",
         default=None,
         help=(
-            "every15, fade, spread_mm, venue_lag, or all. "
+            "every15, fade, spread_mm, venue_lag, btc15m_lead, or all. "
+            "btc15m_lead is paper-only and is not part of all. "
             "Legacy names five30, halfwallet, and sniper still load. "
             "Default is every15 for run/status/history and all for scoreboard."
         ),
@@ -400,6 +421,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Where to write scoreboard.json (default: <state-dir>/scoreboard.json)",
     )
 
+    arb = subparsers.add_parser(
+        "arb-scan",
+        help="Read-only Polymarket US cross-outcome scan. Places no orders.",
+    )
+    arb.add_argument(
+        "--state-dir",
+        help="Root directory for the opportunity log (default: ~/.velocity)",
+    )
+    arb_group = arb.add_mutually_exclusive_group()
+    arb_group.add_argument(
+        "--once",
+        action="store_true",
+        help="Scan once and exit. This is the default.",
+    )
+    arb_group.add_argument(
+        "--loop",
+        action="store_true",
+        help="Keep scanning until Ctrl+C. Still places no orders.",
+    )
+    arb.add_argument(
+        "--interval",
+        type=float,
+        default=30.0,
+        help="Seconds between scans when --loop is set (default: 30)",
+    )
+
     live_shared = argparse.ArgumentParser(add_help=False)
     live_shared.add_argument(
         "--state-dir",
@@ -444,6 +491,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _show_history(args)
     if args.command == "scoreboard":
         return _show_scoreboard(args)
+    if args.command == "arb-scan":
+        return _run_arb(args)
     if args.command == "live":
         return _live_command(args)
     parser.print_help()
@@ -466,6 +515,9 @@ def _live_command(args: argparse.Namespace) -> int:
             print(format_status(root))
             return 0
         if args.live_command == "enable":
+            if str(args.profile_name).strip().lower() == "btc15m_lead":
+                print("btc15m_lead is paper-only and cannot be armed.")
+                return 2
             try:
                 get_profile(args.profile_name)
             except KeyError as exc:
@@ -496,6 +548,103 @@ def _live_command(args: argparse.Namespace) -> int:
         return 2
     print("unknown live command")
     return 2
+
+
+def _run_btc15m(args: argparse.Namespace, root: Path) -> int:
+    """Paper BTC 15-minute loop. Does not read live mode and does not trade sports."""
+    from velocity.feeds.base import FeedNotWired
+    from velocity.profiles import get_profile
+    from velocity.signals.btc15m_lead import (
+        Btc15mLeadSession,
+        format_cycle,
+        run_network_once,
+    )
+
+    spec = get_profile("btc15m_lead")
+    bankroll = getattr(args, "bankroll", None) or 500.0
+    session = Btc15mLeadSession(root / spec.name, spec, bankroll=bankroll)
+
+    async def _once() -> str:
+        records = await run_network_once(session)
+        return format_cycle(records)
+
+    if args.once:
+        try:
+            print(asyncio.run(_once()))
+        except FeedNotWired as exc:
+            print(exc)
+            return 1
+        return 0
+
+    print("Starting paper btc15m_lead")
+    print("State: %s" % (root / spec.name))
+    print("Press Ctrl+C to stop.\n")
+
+    async def _loop() -> None:
+        while True:
+            print(await _once())
+            print()
+            await asyncio.sleep(args.interval)
+
+    try:
+        asyncio.run(_loop())
+    except FeedNotWired as exc:
+        print(exc)
+        return 1
+    except KeyboardInterrupt:
+        print("\nStopping...")
+    return 0
+
+
+def _run_arb(args: argparse.Namespace) -> int:
+    """Log positive after-fee US arbs. Places no orders."""
+    from datetime import datetime, timezone
+
+    from velocity.arb import (
+        append_opportunities,
+        format_scan,
+        opportunity_path,
+        scan_gateway,
+    )
+    from velocity.feeds.base import FeedNotWired
+
+    root = _state_root(args)
+    path = opportunity_path(root)
+
+    async def _once() -> str:
+        now = datetime.now(timezone.utc)
+        quotes = await scan_gateway(now)
+        logged = append_opportunities(path, quotes, now)
+        text = format_scan(quotes, logged)
+        if logged:
+            text = "%s\nWrote %s" % (text, path)
+        return text
+
+    if getattr(args, "loop", False):
+        print("Scanning Polymarket US books. No orders will be placed.")
+        print("Press Ctrl+C to stop.\n")
+
+        async def _loop() -> None:
+            while True:
+                print(await _once())
+                print()
+                await asyncio.sleep(args.interval)
+
+        try:
+            asyncio.run(_loop())
+        except FeedNotWired as exc:
+            print(exc)
+            return 1
+        except KeyboardInterrupt:
+            print("\nStopping...")
+        return 0
+
+    try:
+        print(asyncio.run(_once()))
+    except FeedNotWired as exc:
+        print(exc)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

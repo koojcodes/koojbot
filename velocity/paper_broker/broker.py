@@ -326,6 +326,60 @@ class PaperBroker:
         self.resting.append(order)
         return FillResult(accepted=True, reason="resting", fill=None)
 
+    def restore(
+        self,
+        cash: float,
+        positions: Dict[str, Position],
+        resting: Optional[list] = None,
+    ) -> None:
+        """Reload a paper wallet. Does not open a socket."""
+        if cash < 0.0:
+            raise ValueError("cash cannot be negative")
+        self.cash = float(cash)
+        self.positions = dict(positions)
+        self.resting = list(resting or [])
+        self._reserved = sum(max(0.0, order.reserved_cash) for order in self.resting)
+
+    def settle(
+        self,
+        market_id: str,
+        payout: float,
+        ts: Optional[datetime] = None,
+    ) -> FillResult:
+        """Close a long at expiry for ``payout`` dollars per share.
+
+        ``payout`` is 0 or 1. Cash is credited and the position is removed.
+        No book is read, no maker or taker fee is charged, and nothing is
+        sent to a venue. Unfilled rests on this market are released first.
+        """
+        if payout < 0.0 or payout > 1.0:
+            return self._reject("bad_payout", market_id)
+        position = self.positions.get(market_id)
+        if position is None:
+            return self._reject("no_position", market_id)
+        if position.side == "short":
+            return self._reject("short_position", market_id)
+        self.cancel_resting(market_id)
+        notional = position.shares * payout
+        cost = position.cost
+        realized = notional - cost
+        when = _stamp(ts)
+        self.cash += notional
+        del self.positions[market_id]
+        fill = self._record(
+            market_id=market_id,
+            side="settle",
+            price=payout,
+            shares=position.shares,
+            notional=notional,
+            fees=0.0,
+            realized_pnl=realized,
+            ts=when,
+            depth_source="settlement",
+            touch_price=payout,
+        )
+        return FillResult(accepted=True, reason="settled", fill=fill)
+
     def cancel_resting(self, market_id: Optional[str] = None) -> int:
         """Drop resting orders and release their cash. Returns how many dropped."""
         kept = []

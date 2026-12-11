@@ -128,6 +128,25 @@ python -m velocity.scripts.reprice_history
 python -m velocity.scripts.reprice_history --apply
 ```
 
+## BTC 15-minute lead and US arb scan
+
+These two runners are paper and read-only. They are not part of `--profile all`, and `btc15m_lead` cannot be armed with `live enable`. Neither one imports an order client.
+
+`btc15m_lead` reads Polymarket US 15-minute BTC up/down markets from the public gateway and a public BTC spot print (Coinbase, then Kraken, then Binance, then CF Benchmarks). Each scan appends a JSON line to `~/.velocity/btc15m_lead/shadow.jsonl` with the window open, seconds left, lead in basis points, and the Yes book's best bid, best ask, and 3-cent depth. When the lead is at least 5 bps and at least 5 minutes remain, it rests a buy 1 cent inside a fair estimate, for 25 seconds, capped at 10 percent of the visible 3-cent ask depth. The fill, if the ask later trades through the limit, pays no maker fee. There is no hard stop and no exit into the book. At the window close the paper position settles at $1 or $0. A flat print pays Up.
+
+```bash
+python -m velocity run --once --profile btc15m_lead
+python -m velocity run --paper --profile btc15m_lead
+python -m velocity status --profile btc15m_lead
+```
+
+`arb-scan` checks multi-outcome Polymarket US events (sports game winners, crypto price-range buckets, and any event marked mutually exclusive, including weather). Buy-all is the sum of best asks under $1. Sell-all is the sum of best bids over $1. Both are net of the US taker fee on every leg, and the size is the thinnest leg's shares within 3 cents of the touch. Positive nets are appended to `~/.velocity/us_arb_scan/opportunities.jsonl`. Nothing is ordered.
+
+```bash
+python -m velocity arb-scan --once
+python -m velocity arb-scan --loop --interval 30
+```
+
 ## Data Feeds
 
 The system fetches live data from public APIs (no authentication required for reads):
@@ -137,6 +156,8 @@ The system fetches live data from public APIs (no authentication required for re
 | Polymarket | Gamma API + CLOB | Active markets, orderbooks |
 | Kalshi | Public API | Open markets, orderbooks |
 | ESPN | Scoreboard API | Live NFL, NBA games |
+| Polymarket US BTC 15m | gateway.polymarket.us | Up/down windows and books |
+| BTC spot | Coinbase, Kraken, Binance, CF Benchmarks | Public last price, no key |
 
 Feeds handle rate limits and transient failures with exponential backoff.
 
@@ -179,8 +200,12 @@ velocity/
   publish.py              scoreboard upload for the dashboard
   feeds/base.py           feed protocols
   feeds/polymarket.py     Polymarket Gamma + CLOB
+  feeds/polymarket_us.py  Polymarket US gateway, including BTC 15m
+  feeds/btc_spot.py       public BTC spot with fallbacks
   feeds/kalshi.py         Kalshi public API
   feeds/sports.py         ESPN scoreboard
+  signals/btc15m_lead.py  paper BTC 15m lead logger and passive limits
+  arb.py                  read-only US cross-outcome scan
   persistence/store.py    JSON state persistence
   live/                    Polymarket US orders, off until `live enable`
   scripts/reprice_history.py  fees and slippage on stored trades

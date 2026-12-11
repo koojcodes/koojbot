@@ -1,18 +1,20 @@
-"""Read-only Polymarket US sports books.
+"""Read-only Polymarket US books.
 
 Public market data lives on ``https://gateway.polymarket.us`` and does not
 use an API key. Orders stay on ``api.polymarket.us`` and are not sent from
-this module. Candidates use venue ``polymarket_us`` and the market slug as
-``market_id``, which is the id the live broker sends as ``marketSlug``.
+this module. Sports candidates use venue ``polymarket_us`` and the market
+slug as ``market_id``, which is the id the live broker sends as
+``marketSlug``. BTC 15-minute up/down markets are parsed separately and
+are not returned by the sports snapshot.
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     import httpx
@@ -99,6 +101,26 @@ def is_game_winner_type(kind: Optional[str]) -> bool:
     if "moneyline" in text or text.endswith(_WINNER_SUFFIXES):
         return True
     return text in ("winner", "game_winner", "full_game_winner")
+
+
+def market_sports_type(market: Dict[str, Any]) -> str:
+    """Sports type label, or ``\"\"`` when the payload has none."""
+    return _market_type(market)
+
+
+def asset_price_type(market: Dict[str, Any]) -> str:
+    """Retail ``assetPriceTerms.marketType`` or the institutional enum."""
+    terms = market.get("assetPriceTerms") or market.get("asset_price_terms") or {}
+    if isinstance(terms, dict):
+        value = terms.get("marketType") or terms.get("market_type")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    meta = market.get("metadata")
+    if isinstance(meta, dict):
+        value = meta.get("crypto_market_type")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
 
 
 def event_query_params(now: datetime) -> Dict[str, Any]:
@@ -195,7 +217,30 @@ def _market_type(market: Dict[str, Any]) -> str:
     return ""
 
 
+def _is_asset_price_market(market: Dict[str, Any]) -> bool:
+    """True for crypto, metal, and index contracts. Those are not sports."""
+    terms = market.get("assetPriceTerms") or market.get("asset_price_terms")
+    if isinstance(terms, dict) and (
+        terms.get("marketType") or terms.get("horizon") or terms.get("asset")
+    ):
+        return True
+    meta = market.get("metadata")
+    if isinstance(meta, dict) and (
+        meta.get("crypto_market_type") or meta.get("event_category") == "CRY"
+    ):
+        return True
+    return False
+
+
 def _keep_market(market: Dict[str, Any]) -> bool:
+    if _is_asset_price_market(market):
+        return False
+    series = market.get("seriesSlug") or market.get("series_slug") or ""
+    meta = market.get("metadata") if isinstance(market.get("metadata"), dict) else {}
+    if not series:
+        series = meta.get("event_series") or ""
+    if isinstance(series, str) and series.strip().lower() == "btc-updown-15m":
+        return False
     if market.get("active") is False or market.get("closed") is True:
         return False
     status = market.get("status")
@@ -488,6 +533,294 @@ def to_candidate(pending: _Pending) -> MarketCandidate:
     )
 
 
+# BTC 15-minute up/down. Identified from typed terms, not from the slug.
+BTC15M_SERIES = "btc-updown-15m"
+_UPDOWN_TYPES = {
+    "asset_price_market_type_up_down",
+    "updown",
+    "up_down",
+    "up-or-down",
+}
+_BTC_ASSETS = {"btc", "bitcoin", "xbt", "crypto:btc"}
+_HORIZON_15M = {"15m", "15min"}
+
+
+@dataclass(frozen=True)
+class Btc15mMarket:
+    """One Polymarket US BTC 15-minute up/down window.
+
+    The book is the long side (Yes / Up). Down is the complement. The slug
+    is the gateway id used to read the book. It is not parsed for the type.
+    """
+
+    market_id: str
+    title: str
+    window_start: float
+    window_end: float
+    price_to_beat: Optional[float] = None
+    book: TopOfBook = TopOfBook(best_bid=None, best_ask=None)
+    category: str = "crypto"
+
+
+def btc15m_query_params() -> Dict[str, Any]:
+    """Active crypto events. The 15-minute BTC filter is applied client-side.
+
+    Typed ``assetPriceTerms`` decide what is a 15-minute BTC up/down market.
+    This query does not set sports filters, so it cannot change game-winner
+    discovery.
+    """
+    return {
+        "active": "true",
+        "closed": "false",
+        "ended": "false",
+        "categories": "crypto",
+        "limit": 100,
+    }
+
+
+def _epoch(value: Any) -> Optional[float]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if number > 1_000_000_000:
+            return number
+    parsed = _parse_time(value)
+    if parsed is not None:
+        return parsed.timestamp()
+    number = _as_float(value)
+    if number is not None and number > 1_000_000_000:
+        return number
+    return None
+
+
+def _amount(value: Any) -> Optional[float]:
+    price = _as_float(value)
+    if price is None or price <= 0.0:
+        return None
+    return price
+
+
+def _series_name(market: Dict[str, Any], event: Dict[str, Any]) -> str:
+    meta = market.get("metadata") if isinstance(market.get("metadata"), dict) else {}
+    for source in (market, event, meta):
+        if not isinstance(source, dict):
+            continue
+        for key in ("seriesSlug", "series_slug", "event_series"):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().lower()
+    return ""
+
+
+def _asset_name(market: Dict[str, Any], event: Dict[str, Any]) -> str:
+    terms = market.get("assetPriceTerms") or market.get("asset_price_terms") or {}
+    if not isinstance(terms, dict):
+        terms = {}
+    asset = terms.get("asset")
+    if isinstance(asset, dict):
+        symbol = asset.get("symbol") or ""
+    elif isinstance(asset, str):
+        symbol = asset
+    else:
+        symbol = ""
+    if not symbol:
+        meta = market.get("metadata") if isinstance(market.get("metadata"), dict) else {}
+        symbol = meta.get("crypto_asset_slug") or meta.get("event_subcategory") or ""
+    if not symbol:
+        symbol = event.get("subcategory") or ""
+    return str(symbol).strip().lower()
+
+
+def _horizon_name(market: Dict[str, Any]) -> str:
+    terms = market.get("assetPriceTerms") or market.get("asset_price_terms") or {}
+    if isinstance(terms, dict):
+        value = terms.get("horizon")
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    meta = market.get("metadata")
+    if isinstance(meta, dict):
+        value = meta.get("crypto_horizon")
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    return ""
+
+
+def is_btc_15m_updown(market: Dict[str, Any], event: Optional[Dict[str, Any]] = None) -> bool:
+    """True for a BTC 15-minute up/down contract.
+
+    Mapping uses ``assetPriceTerms`` / instrument metadata / ``seriesSlug``.
+    The market slug is not inspected. A slug that merely looks like
+    ``btc-updown-15m`` is not enough.
+    """
+    if not isinstance(market, dict):
+        return False
+    event = event or {}
+    market_type = asset_price_type(market).strip().lower()
+    horizon = _horizon_name(market)
+    asset = _asset_name(market, event)
+    series = _series_name(market, event)
+    type_ok = market_type in _UPDOWN_TYPES
+    horizon_ok = horizon in _HORIZON_15M
+    asset_ok = asset in _BTC_ASSETS
+    series_ok = series == BTC15M_SERIES
+    if market_type and not type_ok:
+        return False
+    if horizon and not horizon_ok:
+        return False
+    if series_ok and (not market_type or type_ok) and (not horizon or horizon_ok):
+        return True
+    return type_ok and horizon_ok and asset_ok
+
+
+def _window_bounds(
+    market: Dict[str, Any], event: Dict[str, Any]
+) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    terms = market.get("assetPriceTerms") or market.get("asset_price_terms") or {}
+    if not isinstance(terms, dict):
+        terms = {}
+    meta = market.get("metadata") if isinstance(market.get("metadata"), dict) else {}
+    start = _epoch(terms.get("windowStart") or terms.get("window_start"))
+    end = _epoch(terms.get("windowEnd") or terms.get("window_end"))
+    if start is None:
+        start = _epoch(meta.get("interval_start") or meta.get("event_start_time"))
+    if end is None:
+        end = _epoch(meta.get("interval_end"))
+    if start is None:
+        start = _epoch(event.get("startTime") or event.get("startDate") or market.get("startDate"))
+    if end is None:
+        end = _epoch(market.get("endDate") or event.get("endDate"))
+    price = _amount(terms.get("priceToBeat") or terms.get("price_to_beat"))
+    if price is None:
+        price = _amount(meta.get("price_to_beat"))
+    return start, end, price
+
+
+def _btc_book(market: Dict[str, Any]) -> TopOfBook:
+    book = book_from_bbo(market)
+    if book is not None:
+        return book
+    bid = _quote(market, "bestBidQuote", "bestBid")
+    ask = _quote(market, "bestAskQuote", "bestAsk")
+    if (bid is None or bid <= 0.0) and (ask is None or ask <= 0.0):
+        return TopOfBook(best_bid=None, best_ask=None)
+    synthetic = book_from_bbo(
+        {
+            "bestBid": bid,
+            "bestAsk": ask,
+            "bidDepth": market.get("bidDepth"),
+            "askDepth": market.get("askDepth"),
+        }
+    )
+    if synthetic is not None:
+        return synthetic
+    return TopOfBook(
+        best_bid=bid if bid and bid > 0.0 else None,
+        best_ask=ask if ask and ask > 0.0 else None,
+    )
+
+
+def _btc_from_market(market: Dict[str, Any], event: Dict[str, Any]) -> Optional[Btc15mMarket]:
+    if market.get("active") is False or market.get("closed") is True:
+        return None
+    status = market.get("status")
+    if isinstance(status, str) and status and status not in (_OPEN, "MARKET_STATE_OPEN"):
+        return None
+    if not is_btc_15m_updown(market, event):
+        return None
+    slug = market.get("slug") or market.get("symbol")
+    if not isinstance(slug, str) or not _SLUG.match(slug):
+        return None
+    start, end, price = _window_bounds(market, event)
+    if start is None or end is None or end <= start:
+        return None
+    title = str(
+        market.get("question")
+        or market.get("title")
+        or event.get("title")
+        or "BTC up or down 15m"
+    )
+    category = str(market.get("category") or event.get("category") or "crypto")
+    return Btc15mMarket(
+        market_id=slug,
+        title=title,
+        window_start=start,
+        window_end=end,
+        price_to_beat=price,
+        book=_btc_book(market),
+        category=category,
+    )
+
+
+def parse_btc15m_payload(payload: Any) -> List[Btc15mMarket]:
+    """Pull BTC 15-minute up/down markets out of an events or markets list.
+
+    No network. Sports markets in the same payload are ignored. The slug is
+    kept as the book id and is not used to decide the contract type.
+    """
+    pairs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    if isinstance(payload, dict) and isinstance(payload.get("events"), list):
+        for event in payload["events"]:
+            if not isinstance(event, dict):
+                continue
+            if event.get("closed") is True or event.get("active") is False:
+                continue
+            nested = event.get("markets") or []
+            if nested:
+                for market in nested:
+                    if isinstance(market, dict):
+                        pairs.append((event, market))
+            elif is_btc_15m_updown(event, event):
+                pairs.append((event, event))
+    elif isinstance(payload, dict) and isinstance(payload.get("markets"), list):
+        for market in payload["markets"]:
+            if not isinstance(market, dict):
+                continue
+            event = market.get("event") if isinstance(market.get("event"), dict) else {}
+            pairs.append((event, market))
+    found: List[Btc15mMarket] = []
+    seen = set()
+    for event, market in pairs:
+        item = _btc_from_market(market, event)
+        if item is None or item.market_id in seen:
+            continue
+        seen.add(item.market_id)
+        found.append(item)
+    return found
+
+
+def windows_to_read(markets: Sequence[Btc15mMarket], now: datetime) -> List[Btc15mMarket]:
+    """The window in progress, plus a neighbor that just ended or is about to open."""
+    now_ts = now.timestamp()
+    chosen = [
+        market
+        for market in markets
+        if market.window_start - 30.0 <= now_ts <= market.window_end + 90.0
+    ]
+    chosen.sort(key=lambda market: (abs(market.window_start - now_ts), market.market_id))
+    return chosen[:4]
+
+
+def active_btc15m(markets: Sequence[Btc15mMarket], now: datetime) -> Optional[Btc15mMarket]:
+    """The window that contains ``now``, if one was parsed."""
+    now_ts = now.timestamp()
+    current = [
+        market
+        for market in markets
+        if market.window_start <= now_ts < market.window_end
+    ]
+    if not current:
+        return None
+    current.sort(key=lambda market: (market.window_end, market.market_id))
+    return current[0]
+
+
+def with_btc_book(market: Btc15mMarket, payload: Any) -> Btc15mMarket:
+    """Replace the book when a ``/book`` or ``/bbo`` body parsed."""
+    book = book_from_bbo(payload)
+    if book is None:
+        return market
+    return replace(market, book=book)
+
+
 def fetch_bbo(slug: str) -> Optional[TopOfBook]:
     """One public BBO read. No credentials. Refuses to run under pytest."""
     import sys
@@ -582,6 +915,62 @@ class PolymarketUSMarketFeed:
         )
         apply_bbo(pending, bbo)
         apply_history(pending, history, now_ts)
+
+    async def fetch_events(self, params: Optional[Dict[str, Any]] = None) -> Any:
+        """One public events page. Does not send orders."""
+        return await self._get("/v1/events", params=params)
+
+    async def read_books(self, slugs: Sequence[str]) -> Dict[str, TopOfBook]:
+        """Public books for the given slugs. Missing books are omitted."""
+        wanted = []
+        for slug in slugs:
+            if isinstance(slug, str) and _SLUG.match(slug) and slug not in wanted:
+                wanted.append(slug)
+        if not wanted:
+            return {}
+
+        async def _one(slug: str) -> Tuple[str, Optional[TopOfBook]]:
+            payload = await self._get("/v1/markets/%s/book" % slug)
+            return slug, book_from_bbo(payload)
+
+        rows = await asyncio.gather(*[_one(slug) for slug in wanted])
+        found: Dict[str, TopOfBook] = {}
+        for slug, book in rows:
+            if book is not None:
+                found[slug] = book
+        return found
+
+    async def btc15m_markets(self, now: Optional[datetime] = None) -> List[Btc15mMarket]:
+        """Active BTC 15-minute up/down windows, with the public book attached.
+
+        Sports discovery is a different query and is not called here.
+        """
+        if now is None:
+            now = datetime.now(timezone.utc)
+        params = btc15m_query_params()
+        first, second, markets_page = await asyncio.gather(
+            self.fetch_events(params),
+            self.fetch_events(dict(params, offset=100)),
+            self._get("/v1/markets", params=params),
+        )
+        found: List[Btc15mMarket] = []
+        seen = set()
+        for payload in (first, second, markets_page):
+            for item in parse_btc15m_payload(payload):
+                if item.market_id in seen:
+                    continue
+                seen.add(item.market_id)
+                found.append(item)
+        chosen = windows_to_read(found, now)
+        books = await self.read_books([item.market_id for item in chosen])
+        attached: List[Btc15mMarket] = []
+        for item in chosen:
+            book = books.get(item.market_id)
+            if book is None:
+                attached.append(item)
+            else:
+                attached.append(replace(item, book=book))
+        return attached
 
     async def close(self) -> None:
         if self._client is not None and not self._client.is_closed:

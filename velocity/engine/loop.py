@@ -456,6 +456,8 @@ class VelocityEngine:
         candidates: Sequence[MarketCandidate],
     ) -> List[str]:
         """Check for exit conditions on open trades and close them."""
+        if self.profile is not None and self.profile.settle_at_expiry:
+            return []
         if self._broker is None or self._sizer is None or self._state is None:
             return []
 
@@ -1022,6 +1024,9 @@ class VelocityEngine:
         sizer = self._sizer
         if spec is None or state is None or sizer is None:
             return None
+        if spec.settle_at_expiry:
+            self._cycle_note = "paper runner"
+            return None
         self._roll_budget(now)
         decision = sizer.decide()
         if not decision.allowed:
@@ -1376,6 +1381,8 @@ class VelocityEngine:
         return None
 
     def _poll_resting(self, now: datetime, candidates: Sequence[MarketCandidate]) -> Optional[str]:
+        if self.profile is not None and self.profile.settle_at_expiry:
+            return None
         broker = self._broker
         if broker is None or not broker.resting:
             return None

@@ -145,6 +145,8 @@ maker fee = 0
 | --- | --- | --- | --- |
 | 100 | $0.50 | $0.52125 | $1.7375 |
 
+A `btc15m_lead` paper position is not sold into the book. At the window close it settles inside the paper wallet at $1 or $0 per share, with no fee and no liquidity penalty. That credit is not an order. The US arb scan prices a hypothetical take of every leg with the taker schedule above and does not send those orders either.
+
 ## Repricing old trades
 
 ```

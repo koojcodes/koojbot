@@ -224,7 +224,14 @@ def archive_profile_state(state_dir: Path) -> Optional[Path]:
         return None
     movable = [
         name
-        for name in (STATE_FILE, TRADE_LOG_FILE, DAILY_SUMMARY_FILE, "shadow_log.jsonl")
+        for name in (
+            STATE_FILE,
+            TRADE_LOG_FILE,
+            DAILY_SUMMARY_FILE,
+            "shadow_log.jsonl",
+            "shadow.jsonl",
+            "session.json",
+        )
         if (state_dir / name).is_file()
     ]
     if not movable:
