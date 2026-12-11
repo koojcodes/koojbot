@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from velocity.live import LIVE_VENUE
-from velocity.profiles import PROFILE_NAMES
+from velocity.profiles import KNOWN_PROFILE_NAMES
 
 MODE_FILE = "live_mode.json"
 HALT_FILE = "HALT"
@@ -78,7 +78,7 @@ def enforce_halt(root: Path, profile: str = "") -> str:
     """
     if not halt_present(root):
         return ""
-    names = (profile,) if profile else PROFILE_NAMES
+    names = (profile,) if profile else KNOWN_PROFILE_NAMES
     reverted = []
     for name in names:
         if not name:

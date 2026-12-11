@@ -63,6 +63,35 @@ class SizingConfig:
             raise ValueError("bankroll_halve_at must be positive")
 
 
+# The named $50 book. ``sizing_for_bankroll`` scales the dollar knobs
+# from these figures. Ratios (halt, drawdown reset, position percent) stay.
+BASELINE_BANKROLL = 50.0
+BASELINE_BASE_SIZE = 5.0
+BASELINE_SIZE_FLOOR = 2.0
+BASELINE_HALVE_AT = 200.0
+
+
+def sizing_for_bankroll(
+    bankroll: float,
+    max_position_pct: float = 0.25,
+) -> SizingConfig:
+    """Scale the $50 stake, floor, and halve point with ``bankroll``.
+
+    At $500 the stake is $50, the floor is $20, and the halve threshold
+    is $2,000. At $50 the result matches ``SizingConfig`` defaults.
+    """
+    if bankroll <= 0.0:
+        raise ValueError("bankroll must be positive")
+    scale = float(bankroll) / BASELINE_BANKROLL
+    return SizingConfig(
+        starting_bankroll=float(bankroll),
+        base_size=BASELINE_BASE_SIZE * scale,
+        size_floor=BASELINE_SIZE_FLOOR * scale,
+        bankroll_halve_at=BASELINE_HALVE_AT * scale,
+        max_position_pct=max_position_pct,
+    )
+
+
 @dataclass(frozen=True)
 class ScannerConfig:
     """Liquidity and velocity screen, then the probability-versus-return score."""

@@ -130,6 +130,21 @@ The table shows $0.05 for the last row because it rounds the display to the cent
 
 Geopolitics is fee-free on that page. The scanner does not trade it. Category rates other than sports are in `polymarket_taker_fee` via the `fee_rate` argument. The broker’s default for a Polymarket fill is the sports rate.
 
+## Polymarket US
+
+The US books come from the public gateway `https://gateway.polymarket.us`. Paper accounting uses the US API schedule. This package does not send US orders.
+
+```
+taker fee = C × Θ × p × (1−p)
+maker fee = 0
+```
+
+Θ is `0.0695`. Through 2026-12-31 the API rebates 70% of that taker fee, so the cash charge uses `0.02085`. From 2027-01-01 the full `0.0695` applies. The fee is rounded to 5 decimal places, same as the international sports fee. A resting paper limit that fills as a maker pays nothing and does not take the slippage penalty. Its `depth_source` is `maker`.
+
+| Shares | Price | Through 2026-12-31 | From 2027-01-01 |
+| --- | --- | --- | --- |
+| 100 | $0.50 | $0.52125 | $1.7375 |
+
 ## Repricing old trades
 
 ```

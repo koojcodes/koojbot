@@ -42,7 +42,11 @@ class GateResult:
 def evaluate(root: Path, profile: str, limits: Optional[LiveLimits] = None) -> GateResult:
     """Judge ``<root>/<profile>/paper_state.json`` against the live gate."""
     chosen = normalize(limits if limits is not None else LiveLimits())
-    rows = _load_history(root / profile / STATE_FILE)
+    payload = _load_payload(root / profile / STATE_FILE)
+    rows = payload.get("trade_history") or []
+    if not isinstance(rows, list):
+        rows = []
+    rows = [row for row in rows if isinstance(row, dict)]
     counted = [row for row in rows if _qualifies(row)]
     ordered = sorted(
         enumerate(counted),
@@ -56,7 +60,9 @@ def evaluate(root: Path, profile: str, limits: Optional[LiveLimits] = None) -> G
             day_set.add(day)
     total = sum(nets)
     expectancy = (total / float(len(nets))) if nets else None
-    drawdown = _drawdown(chosen.starting_bankroll, nets)
+    # Drawdown is measured from the paper wallet's own starting bankroll.
+    # The live cap stays $50 and is not the denominator for this percent.
+    drawdown = _drawdown(_paper_start(payload, chosen.starting_bankroll), nets)
     reasons = _reasons(
         chosen,
         counted=len(nets),
@@ -168,16 +174,27 @@ def _day(value: object) -> Optional[str]:
     return None
 
 
-def _load_history(path: Path) -> List[dict]:
+def _paper_start(payload: dict, fallback: float) -> float:
+    """Profile starting bankroll, or ``fallback`` when the file never stored one."""
+    raw = payload.get("starting_bankroll")
+    if raw is None or raw == "":
+        return float(fallback)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(fallback)
+    if value <= 0.0:
+        return float(fallback)
+    return value
+
+
+def _load_payload(path: Path) -> dict:
     if not path.is_file():
-        return []
+        return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeError, ValueError):
-        return []
+        return {}
     if not isinstance(data, dict):
-        return []
-    history = data.get("trade_history") or []
-    if not isinstance(history, list):
-        return []
-    return [row for row in history if isinstance(row, dict)]
+        return {}
+    return data

@@ -20,13 +20,19 @@ from datetime import datetime, timezone
 from typing import Callable, Dict, Optional
 
 from velocity.config import reject_live
-from velocity.fees import taker_fee
+from velocity.fees import maker_fee, taker_fee
 from velocity.models import TopOfBook
 from velocity.paper_broker.impact import plan_fill
+from velocity.paper_broker.limits import (
+    RestingOrder,
+    limit_is_passive,
+    opposite_size,
+    quote_crosses,
+)
 
 logger = logging.getLogger("velocity.paper")
 
-_NO_BOOK = ("no_ask", "no_bid", "no_book")
+_NO_BOOK = ("no_ask", "no_bid", "no_book", "no_ladder")
 FeeFn = Callable[[float, float], float]
 
 
@@ -86,6 +92,8 @@ class PaperBroker:
         self.paper_only = True
         self.positions: Dict[str, Position] = {}
         self.fills: list = []
+        self.resting: list = []
+        self._reserved = 0.0
 
     def buy(
         self,
@@ -94,6 +102,7 @@ class PaperBroker:
         book: TopOfBook,
         ts: Optional[datetime] = None,
         venue: Optional[str] = None,
+        allow_penalty: bool = True,
     ) -> FillResult:
         """Buy shares by walking the asks, spending at most ``budget`` cash."""
         refusal = self._budget_refusal(budget)
@@ -107,6 +116,7 @@ class PaperBroker:
             "buy",
             budget=budget,
             fee_for=self._fee_fn(venue, market_id),
+            allow_penalty=allow_penalty,
         )
         if not plan.accepted:
             return self._reject(plan.reason, market_id)
@@ -128,6 +138,7 @@ class PaperBroker:
         book: TopOfBook,
         ts: Optional[datetime] = None,
         venue: Optional[str] = None,
+        allow_penalty: bool = True,
     ) -> FillResult:
         """Sell the bids to open a paper short. Still not a venue order.
 
@@ -151,6 +162,7 @@ class PaperBroker:
             budget=budget,
             fee_for=self._fee_fn(venue, market_id),
             share_cap=room,
+            allow_penalty=allow_penalty,
         )
         if not plan.accepted:
             return self._reject(plan.reason, market_id)
@@ -174,6 +186,7 @@ class PaperBroker:
         shares: Optional[float] = None,
         ts: Optional[datetime] = None,
         venue: Optional[str] = None,
+        allow_penalty: bool = True,
     ) -> FillResult:
         """Buy the asks to close a paper short."""
         position = self.positions.get(market_id)
@@ -187,6 +200,7 @@ class PaperBroker:
             "buy",
             shares=min(requested, position.shares),
             fee_for=self._fee_fn(venue, market_id),
+            allow_penalty=allow_penalty,
         )
         if not plan.accepted:
             return self._reject(plan.reason, market_id)
@@ -208,6 +222,7 @@ class PaperBroker:
         shares: Optional[float] = None,
         ts: Optional[datetime] = None,
         venue: Optional[str] = None,
+        allow_penalty: bool = True,
     ) -> FillResult:
         """Sell by walking the bids. Omit ``shares`` to close the position."""
         position = self.positions.get(market_id)
@@ -223,6 +238,7 @@ class PaperBroker:
             "sell",
             shares=min(requested, position.shares),
             fee_for=self._fee_fn(venue, market_id),
+            allow_penalty=allow_penalty,
         )
         if not plan.accepted:
             return self._reject(plan.reason, market_id)
@@ -258,10 +274,157 @@ class PaperBroker:
         fee = self._mark_fee(proceeds)
         return (proceeds - fee) - position.cost
 
+    def spendable(self) -> float:
+        """Cash that is not already reserved for a resting buy."""
+        return self.cash - self._reserved
+
+    def place_limit(
+        self,
+        market_id: str,
+        side: str,
+        limit_price: float,
+        shares: float,
+        ttl_seconds: float,
+        placed_ts: float,
+        book: TopOfBook,
+        venue: Optional[str] = None,
+    ) -> FillResult:
+        """Rest a maker order. It does not fill on this call.
+
+        Buys reserve cash at the limit so a later taker cannot spend it.
+        The order is refused when it would cross, when the size is empty,
+        or when the reserve would spend the whole wallet.
+        """
+        if side not in ("buy", "sell"):
+            raise ValueError("side must be buy or sell")
+        if shares <= 1e-12 or limit_price <= 0.0 or limit_price >= 1.0:
+            return self._reject("empty_budget", market_id)
+        if ttl_seconds <= 0.0:
+            return self._reject("expired", market_id)
+        if not limit_is_passive(side, limit_price, book):
+            return self._reject("would_cross", market_id)
+        if any(item.market_id == market_id and item.side == side for item in self.resting):
+            return self._reject("already_resting", market_id)
+        reserved = 0.0
+        if side == "buy":
+            reserved = shares * limit_price
+            refusal = self._budget_refusal(reserved)
+            if refusal is not None:
+                return refusal
+            self._reserved += reserved
+        order = RestingOrder(
+            order_id=uuid.uuid4().hex[:12],
+            market_id=market_id,
+            venue=venue or "",
+            side=side,
+            limit_price=limit_price,
+            shares=shares,
+            placed_ts=float(placed_ts),
+            ttl_seconds=float(ttl_seconds),
+            reserved_cash=reserved,
+        )
+        self.resting.append(order)
+        return FillResult(accepted=True, reason="resting", fill=None)
+
+    def cancel_resting(self, market_id: Optional[str] = None) -> int:
+        """Drop resting orders and release their cash. Returns how many dropped."""
+        kept = []
+        dropped = 0
+        for order in self.resting:
+            if market_id is not None and order.market_id != market_id:
+                kept.append(order)
+                continue
+            self._release(order)
+            dropped += 1
+        self.resting = kept
+        return dropped
+
+    def poll_limits(
+        self,
+        quotes: Dict[str, TopOfBook],
+        now_ts: float,
+        ts: Optional[datetime] = None,
+    ) -> list:
+        """Fill orders the opposite quote has crossed, and expire the rest.
+
+        Each item is ``(status, order, fill)`` where status is ``filled``
+        or ``expired``. A fill pays the maker fee and does not walk the book.
+        """
+        events = []
+        still = []
+        for order in list(self.resting):
+            if now_ts + 1e-9 >= order.placed_ts + order.ttl_seconds:
+                self._release(order)
+                events.append(("expired", order, None))
+                continue
+            book = quotes.get(order.market_id)
+            if book is None or not quote_crosses(order, book):
+                still.append(order)
+                continue
+            shown = opposite_size(order, book)
+            if shown <= 1e-12:
+                still.append(order)
+                continue
+            filled_shares = order.shares if order.shares < shown else shown
+            fill = self._fill_resting(order, filled_shares, ts)
+            if fill is None:
+                self._release(order)
+                events.append(("expired", order, None))
+                continue
+            events.append(("filled", order, fill))
+        self.resting = still
+        return events
+
+    def _fill_resting(
+        self,
+        order: RestingOrder,
+        shares: float,
+        ts: Optional[datetime],
+    ) -> Optional[Fill]:
+        self._release(order)
+        price = order.limit_price
+        position = self.positions.get(order.market_id)
+        if position is not None and (
+            (order.side == "buy" and position.side == "short")
+            or (order.side == "sell" and position.side != "short")
+        ):
+            shares = min(shares, position.shares)
+        notional = shares * price
+        fee = 0.0
+        if order.venue:
+            fee = maker_fee(order.venue, shares, price)
+        if fee < 0.0:
+            fee = 0.0
+        if order.side == "buy" and position is not None and position.side == "short":
+            result = self._apply_cover(
+                position, price, shares, notional, fee, "maker", price, ts
+            )
+        elif order.side == "sell" and position is not None and position.side != "short":
+            result = self._apply_sell(
+                position, price, shares, notional, fee, "maker", price, ts
+            )
+        elif order.side == "sell":
+            result = self._apply_short(
+                order.market_id, price, shares, notional, fee, "maker", price, ts
+            )
+        else:
+            result = self._apply_buy(
+                order.market_id, price, shares, notional, fee, "maker", price, ts
+            )
+        if not result.accepted or result.fill is None:
+            return None
+        return result.fill
+
+    def _release(self, order: RestingOrder) -> None:
+        if order.reserved_cash > 0.0:
+            self._reserved = max(0.0, self._reserved - order.reserved_cash)
+            order.reserved_cash = 0.0
+
     def _budget_refusal(self, budget: float) -> Optional[FillResult]:
         if budget <= 0.0:
             return self._reject("empty_budget")
-        if budget >= self.cash:
+        spendable = self.spendable()
+        if budget >= spendable:
             return self._reject("all_in")
         cap = self.cash * self.max_position_pct
         if budget > cap + 1e-9:
@@ -319,7 +482,7 @@ class PaperBroker:
         ts: Optional[datetime],
     ) -> FillResult:
         debit = notional + fees
-        if debit > self.cash + 1e-9:
+        if debit > self.spendable() + 1e-9:
             return self._reject("insufficient_cash", market_id)
         when = _stamp(ts)
         self.cash -= debit

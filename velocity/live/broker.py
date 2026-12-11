@@ -21,7 +21,7 @@ from velocity.live.limits import LiveLimits, load_limits
 from velocity.live.mode import halt_present, is_live, write_mode
 from velocity.models import TopOfBook
 from velocity.paper_broker.broker import Fill, FillResult, Position
-from velocity.profiles import PROFILE_NAMES
+from velocity.profiles import KNOWN_PROFILE_NAMES
 
 log = logging.getLogger("velocity.live")
 
@@ -104,7 +104,7 @@ def portfolio_exposure(
 ) -> float:
     """Cost basis of live positions. An unreadable file counts as a full book."""
     total = 0.0
-    for name in PROFILE_NAMES:
+    for name in KNOWN_PROFILE_NAMES:
         if name == overlay_profile and overlay_cost is not None:
             total += max(0.0, overlay_cost)
             continue
@@ -127,7 +127,7 @@ def portfolio_day_loss(
     """Sum of per-profile net losses for ``day``. Winners do not offset losers."""
     total = 0.0
     limit = load_limits(root).max_daily_loss_total
-    for name in PROFILE_NAMES:
+    for name in KNOWN_PROFILE_NAMES:
         if name == overlay_profile and overlay_state is not None:
             total += _loss_on(overlay_state, day)
             continue

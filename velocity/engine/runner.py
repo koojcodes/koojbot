@@ -24,6 +24,7 @@ def build_profile_engines(
     root: Path,
     names: Optional[Sequence[str]] = None,
     allow_live: bool = False,
+    bankroll: Optional[float] = None,
 ) -> List[VelocityEngine]:
     """One engine per profile, each writing to ``root/<profile>/``.
 
@@ -44,7 +45,7 @@ def build_profile_engines(
         spec = load_profile(root, name)
         engines.append(
             VelocityEngine(
-                config=velocity_config_for(spec),
+                config=velocity_config_for(spec, bankroll=bankroll),
                 state_dir=root / spec.name,
                 profile=spec,
                 allow_live=spec.name in live_names,

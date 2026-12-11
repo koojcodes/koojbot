@@ -69,6 +69,12 @@ EVERY15 = dataclasses.replace(
     min_hold_seconds=0.0,
     max_hold_seconds=None,
     thesis_hold=False,
+    passive_entry=False,
+    defer_for_best=False,
+    game_winner_only=False,
+    require_ladder=False,
+    allowed_venues=(),
+    min_book_depth_dollars=0.0,
 )
 
 

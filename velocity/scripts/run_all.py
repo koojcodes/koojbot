@@ -1,4 +1,4 @@
-"""Start all five paper profiles in one process.
+"""Start the active paper profiles in one process.
 
 Examples:
     python -m velocity.scripts.run_all

@@ -32,7 +32,7 @@ from velocity.persistence.store import (
     load_state,
     save_state,
 )
-from velocity.profiles import PROFILE_NAMES
+from velocity.profiles import KNOWN_PROFILE_NAMES, PROFILE_NAMES
 from velocity.scoreboard import STARTING_BANKROLL
 from velocity.sizing.adaptive import AdaptiveSizer
 
@@ -272,7 +272,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     raw = (args.profile or "all").strip().lower()
     if raw == "all":
         names: Tuple[str, ...] = PROFILE_NAMES
-    elif raw in PROFILE_NAMES:
+    elif raw in KNOWN_PROFILE_NAMES:
         names = (raw,)
     else:
         print("unknown profile: %s" % raw)

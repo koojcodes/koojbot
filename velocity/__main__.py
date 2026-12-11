@@ -108,7 +108,8 @@ def _run_loop(args: argparse.Namespace) -> int:
         return 2
 
     root = _state_root(args)
-    if getattr(args, "live", False):
+    allow_live = bool(getattr(args, "live", False))
+    if allow_live:
         from velocity.live.mode import is_live
 
         live_names = tuple(name for name in names if is_live(root, name))
@@ -119,7 +120,18 @@ def _run_loop(args: argparse.Namespace) -> int:
                 print("no requested profile is live. Refusing to start.")
             print("run --paper ignores live mode and stays paper.")
             return 2
-        engines = build_profile_engines(root, names, allow_live=True)
+    if getattr(args, "reset", False):
+        from velocity.persistence.store import archive_profile_state
+
+        for name in names:
+            archive_profile_state(root / name)
+    engines = build_profile_engines(
+        root,
+        names,
+        allow_live=allow_live,
+        bankroll=getattr(args, "bankroll", None),
+    )
+    if allow_live:
         paper_names = [name for name in names if name not in live_names]
         print("Starting live profiles: %s" % ", ".join(live_names))
         if paper_names:
@@ -132,8 +144,6 @@ def _run_loop(args: argparse.Namespace) -> int:
             print("\nStopping...")
             stop_profiles(engines)
         return 0
-
-    engines = build_profile_engines(root, names, allow_live=False)
 
     if args.once:
         print("Running one paper cycle for: %s" % ", ".join(names))
@@ -310,7 +320,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--profile",
         default=None,
         help=(
-            "every15, five30, halfwallet, sniper, fade, or all. "
+            "every15, fade, spread_mm, venue_lag, or all. "
+            "Legacy names five30, halfwallet, and sniper still load. "
             "Default is every15 for run/status/history and all for scoreboard."
         ),
     )
@@ -342,6 +353,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         type=float,
         default=30.0,
         help="Poll interval in seconds (default: 30)",
+    )
+    run_parser.add_argument(
+        "--bankroll",
+        type=float,
+        default=500.0,
+        help=(
+            "Paper starting bankroll. Scales the $50 stake, floor, and "
+            "halve point. Default 500 (stake $50, floor $20, halve at $2000)."
+        ),
+    )
+    run_parser.add_argument(
+        "--reset",
+        action="store_true",
+        help=(
+            "Archive the paper wallet (state, trade log, daily summary) "
+            "and start clean at --bankroll. Leaves live_mode.json and HALT."
+        ),
     )
 
     subparsers.add_parser("status", parents=[shared], help="Show one profile's state")
