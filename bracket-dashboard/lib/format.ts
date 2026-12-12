@@ -30,14 +30,29 @@ export function price(value: number | null): string {
   return value.toFixed(3);
 }
 
-export function updatedLabel(iso: string, now: number): { text: string; stale: boolean } {
+export function updatedLabel(
+  iso: string,
+  now: number,
+): { text: string; stale: boolean; seconds: number } {
   const then = Date.parse(iso);
-  if (Number.isNaN(then)) return { text: "updated unknown", stale: true };
+  if (Number.isNaN(then)) return { text: "updated unknown", stale: true, seconds: Number.POSITIVE_INFINITY };
   const seconds = Math.max(0, Math.round((now - then) / 1000));
   return {
     text: `updated ${seconds}s ago`,
     stale: seconds >= STALE_AFTER_SECONDS,
+    seconds,
   };
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+export function clock(iso: string): string {
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return "—";
+  const date = new Date(then);
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${MONTHS[date.getMonth()]} ${date.getDate()} ${hours}:${minutes}`;
 }
 
 export function checkLine(check: Check): string {
