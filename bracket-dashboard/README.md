@@ -1,20 +1,21 @@
 # Bracket dashboard
 
-Phone-first scoreboard for the five paper velocity wallets (`halfwallet`, `sniper`, `fade`, `five30`, `every15`). The Mac bracket uploads one JSON file to Vercel Blob at the end of each cycle. This app reads that file on the server and the page polls it every 5 seconds.
+Wide scoreboard for the paper velocity wallets (`halfwallet`, `sniper`, `fade`, `five30`, `every15`). The Mac bracket uploads one JSON file to Vercel Blob at the end of each cycle. This app reads that file on the server and the page polls it every 5 seconds.
 
 Nothing here places an order. Do not deploy until the pull request is approved.
 
 ## What you see
 
-Each bot is one card, ranked by bankroll:
+A header bar shows the title, `updated Ns ago` (amber after 2 minutes, red after 10), and totals across every profile: bankroll, P&L in dollars and percent, open bets, and trades.
 
-- Balance, P&L in dollars and percent, W–L, win rate, trade count, total fees, and total slippage
-- **Open** — sport, market, side, stake, entry, and the current mark when the cycle has one
-- **Considering** — up to five names from this cycle’s shared scan that the bot did not take. Every bar that profile requires is listed with the threshold, the live value, and pass or fail, plus the reason it is blocked
+Each bot is one card, ranked by bankroll. On a wide screen the cards sit in one row (`xl`: four columns, `md`: two, phone: one):
 
-The bars are read from the loaded profile, including a `thresholds.json` overlay, plus the shared scanner floors (depth, volume, momentum, quote age, time to event, edge). Below the cards is a recent-trades feed. Each closed row shows that trade's fees and slippage, and an open bet shows the entry fee and entry slippage. The header shows `updated Ns ago` and turns into a stale warning after 2 minutes.
+- Rank, name, and a status pill (active, halted, or the cycle note)
+- Balance, P&L in dollars and percent, W–L, win rate, trade count, fees, and slippage
+- **Open** — shown when there is a bet (side, market, stake, entry, mark, fee, slip). Zero open bets is a single “No open bets” line
+- **Considering** — collapsed until you open it, on desktop and on a phone. Each name is one line: market, pass or fail, and why it was blocked. The bars stay behind a second toggle
 
-Open and Considering start collapsed on a phone and open on a wide screen. Either way they toggle.
+The bars are read from the loaded profile, including a `thresholds.json` overlay, plus the shared scanner floors (depth, volume, momentum, quote age, time to event, edge). Below the cards, recent trades are a full-width table: time, profile, market, side, stake, entry to exit, fees, slippage, and net P&L.
 
 ## Local
 
