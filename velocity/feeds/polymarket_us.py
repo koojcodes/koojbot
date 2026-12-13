@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
@@ -67,9 +67,17 @@ MAX_PRICE = 0.95
 ENRICH_LIMIT = 8
 DEFAULT_TIMEOUT = 12.0
 EVENT_LIMIT = 50
+# Four pages is 200 events. Enough for an open card across leagues, and
+# the walk stops as soon as a page comes back short.
+EVENT_MAX_PAGES = 4
 # Keep games that are live, dated today, or starting/ending inside this window.
 _LOOKBACK_SECONDS = 6.0 * 60.0 * 60.0
 _AHEAD_SECONDS = 36.0 * 60.0 * 60.0
+# Regulation plus overtime. Used when the event end is missing or is a
+# futures-style date more than a day after tip-off. The market endDate on
+# US sports books is the settlement window, about two weeks after the game.
+_GAME_LENGTH_SECONDS = 4.0 * 60.0 * 60.0
+_EVENT_END_MAX_AFTER_START = 24.0 * 60.0 * 60.0
 
 
 def accepts_market_type(kind: Optional[str]) -> bool:
@@ -123,33 +131,48 @@ def asset_price_type(market: Dict[str, Any]) -> str:
     return ""
 
 
-def event_query_params(now: datetime) -> Dict[str, Any]:
-    """Query today's sports games, not the first page of long-dated futures.
+def event_query_params(now: datetime, offset: int = 0) -> Dict[str, Any]:
+    """Open sports games, soonest start first.
 
-    The bare ``/v1/events?limit=20`` list leads with season futures. This
-    asks for the UTC calendar date, soonest start first, and the game-winner
-    market types.
+    ``now`` stays in the signature so a caller can pin a clock. The calendar
+    date is not sent. ``eventDate=<today>`` makes the US gateway return
+    resolved events from late 2025 instead of the current open card. Pages
+    are ``EVENT_LIMIT`` events at ``offset``; the snapshot walk stops at
+    ``EVENT_MAX_PAGES``.
     """
-    day = now.astimezone(timezone.utc).date().isoformat()
+    # The clock is not a query field. eventDate returns resolved history.
+    del now
+    page = offset if isinstance(offset, int) and offset > 0 else 0
     return {
         "active": "true",
         "closed": "false",
         "ended": "false",
         "categories": "sports",
-        "eventDate": day,
         "orderBy": "startTime",
         "orderDirection": "asc",
         "limit": EVENT_LIMIT,
+        "offset": page,
         "sportsMarketTypes": list(GAME_WINNER_QUERY_TYPES),
     }
 
 
-def live_event_query_params(now: datetime) -> Dict[str, Any]:
-    """In-progress games, including ones whose event date is already yesterday."""
-    params = event_query_params(now)
+def live_event_query_params(now: datetime, offset: int = 0) -> Dict[str, Any]:
+    """In-progress games, including ones whose event date is already yesterday.
+
+    ``eventDate`` is not sent. A date filter returns resolved history
+    instead of games that are already underway.
+    """
+    params = event_query_params(now, offset)
     params.pop("eventDate", None)
     params["live"] = "true"
     return params
+
+
+def _event_page_count(payload: Any) -> int:
+    """How many events this gateway page returned. A bad body counts as empty."""
+    if isinstance(payload, dict) and isinstance(payload.get("events"), list):
+        return len(payload["events"])
+    return 0
 
 
 def _as_float(value: Any) -> Optional[float]:
@@ -252,29 +275,65 @@ def _keep_market(market: Dict[str, Any]) -> bool:
     return isinstance(slug, str) and bool(_SLUG.match(slug))
 
 
-def _near_term(event: Dict[str, Any], market: Dict[str, Any], now: datetime) -> bool:
-    """Live, today's card, or a start/end inside the near window.
-
-    A payload with no dates at all is kept so recorded fixtures still parse.
-    A contract that ends months out, and is not live and not dated today,
-    is a long-dated future and is dropped.
-    """
-    if event.get("live") or market.get("live"):
-        return True
-    event_date = event.get("eventDate") or market.get("eventDate") or ""
-    if isinstance(event_date, str) and event_date[:10] == now.astimezone(timezone.utc).date().isoformat():
-        return True
-    start = _parse_time(
+def _game_start(event: Dict[str, Any], market: Dict[str, Any]) -> Optional[datetime]:
+    """Tip-off. ``gameStartTime`` is the US field when the event has no start."""
+    return _parse_time(
         event.get("startTime")
         or event.get("startDate")
         or market.get("startTime")
         or market.get("startDate")
         or market.get("gameStartTime")
     )
-    end = _parse_time(market.get("endDate") or event.get("endDate"))
-    if start is None and end is None and not event_date:
+
+
+def _resolution_time(event: Dict[str, Any], market: Dict[str, Any]) -> Optional[datetime]:
+    """When the game is over, not when the contract settles.
+
+    US markets set ``endDate`` about two weeks after the game. The parent
+    event's ``endDate`` is game day. Use the earlier of those two when the
+    event end is a real game length. If the event end is missing, or it is
+    still more than a day after tip-off, use ``gameStartTime`` plus a
+    game-length buffer instead of the settlement date.
+    """
+    market_end = _parse_time(market.get("endDate"))
+    event_end = _parse_time(event.get("endDate"))
+    start = _game_start(event, market)
+    event_usable = event_end is not None
+    if event_end is not None and start is not None:
+        if (event_end - start).total_seconds() > _EVENT_END_MAX_AFTER_START:
+            event_usable = False
+    if not event_usable and start is not None:
+        return start + timedelta(seconds=_GAME_LENGTH_SECONDS)
+    ends = []
+    if event_usable and event_end is not None:
+        ends.append(event_end)
+    if market_end is not None:
+        ends.append(market_end)
+    if not ends:
+        return None
+    return min(ends)
+
+
+def _near_term(event: Dict[str, Any], market: Dict[str, Any], now: datetime) -> bool:
+    """Live, today's card, or a start/end inside the near window.
+
+    A payload with no dates at all is kept so recorded fixtures still parse.
+    A contract that ends months out, and is not live and not dated today,
+    is a long-dated future and is dropped. The market settlement date is
+    not the only end that counts: a game-day event end keeps the market
+    even when ``market.endDate`` is two weeks later.
+    """
+    if event.get("live") or market.get("live"):
         return True
-    for stamp in (start, end):
+    event_date = event.get("eventDate") or market.get("eventDate") or ""
+    if isinstance(event_date, str) and event_date[:10] == now.astimezone(timezone.utc).date().isoformat():
+        return True
+    start = _game_start(event, market)
+    event_end = _parse_time(event.get("endDate"))
+    market_end = _parse_time(market.get("endDate"))
+    if start is None and event_end is None and market_end is None and not event_date:
+        return True
+    for stamp in (start, event_end, market_end):
         if stamp is None:
             continue
         delta = (stamp - now).total_seconds()
@@ -299,14 +358,8 @@ def _pending_from_market(
         return None
     if bid <= 0.0 or bid >= ask:
         bid = max(0.01, ask - 0.01)
-    end = _parse_time(market.get("endDate") or event.get("endDate"))
-    start = _parse_time(
-        event.get("startTime")
-        or event.get("startDate")
-        or market.get("startTime")
-        or market.get("startDate")
-        or market.get("gameStartTime")
-    )
+    end = _resolution_time(event, market)
+    start = _game_start(event, market)
     seconds: Optional[float]
     if end is None:
         seconds = None
@@ -877,17 +930,18 @@ class PolymarketUSMarketFeed:
         """Sports candidates from the public gateway. Does not send orders."""
         if now is None:
             now = datetime.now(timezone.utc)
-        today, live = await asyncio.gather(
-            self._get("/v1/events", params=event_query_params(now)),
-            self._get("/v1/events", params=live_event_query_params(now)),
+        today_pages, live_pages = await asyncio.gather(
+            self._event_pages(now, live=False),
+            self._event_pages(now, live=True),
         )
-        pending = parse_sports_payload(today, now)
-        seen = {item.market_id for item in pending}
-        for item in parse_sports_payload(live, now):
-            if item.market_id in seen:
-                continue
-            seen.add(item.market_id)
-            pending.append(item)
+        pending: List[_Pending] = []
+        seen = set()
+        for payload in list(today_pages) + list(live_pages):
+            for item in parse_sports_payload(payload, now):
+                if item.market_id in seen:
+                    continue
+                seen.add(item.market_id)
+                pending.append(item)
         pending.sort(
             key=lambda item: (
                 not item.is_live,
@@ -900,6 +954,20 @@ class PolymarketUSMarketFeed:
         now_ts = now.timestamp()
         await asyncio.gather(*[self._enrich(item, now_ts) for item in pending])
         return [to_candidate(item) for item in pending if item.ask > 0.0]
+
+    async def _event_pages(self, now: datetime, live: bool) -> List[Any]:
+        """Open-card pages. A short page ends the walk, and four is the cap."""
+        pages: List[Any] = []
+        for index in range(EVENT_MAX_PAGES):
+            if live:
+                params = live_event_query_params(now, index * EVENT_LIMIT)
+            else:
+                params = event_query_params(now, index * EVENT_LIMIT)
+            payload = await self._get("/v1/events", params=params)
+            pages.append(payload)
+            if _event_page_count(payload) < EVENT_LIMIT:
+                break
+        return pages
 
     async def _enrich(self, pending: _Pending, now_ts: float) -> None:
         bbo, history = await asyncio.gather(

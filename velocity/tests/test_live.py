@@ -838,7 +838,7 @@ class UsBookTests(unittest.TestCase):
         self.assertFalse(accepts_market_type("SPORTS_MARKET_TYPE_PROP"))
         self.assertFalse(is_game_winner_type("basketball_point_spread"))
         params = event_query_params(WHEN)
-        self.assertEqual(params["eventDate"], "2026-12-05")
+        self.assertNotIn("eventDate", params)
         self.assertEqual(params["orderBy"], "startTime")
         self.assertEqual(params["orderDirection"], "asc")
         self.assertGreater(params["limit"], 20)
@@ -937,6 +937,228 @@ class UsBookTests(unittest.TestCase):
             candidate.volume_dollars,
             candidate.bid_depth_dollars + candidate.ask_depth_dollars,
         )
+
+    def test_open_card_query_omits_event_date_and_parses_current_games(self) -> None:
+        from velocity.feeds.polymarket_us import (
+            EVENT_LIMIT,
+            EVENT_MAX_PAGES,
+            event_query_params,
+            live_event_query_params,
+            parse_sports_payload,
+        )
+
+        params = event_query_params(WHEN)
+        self.assertNotIn("eventDate", params)
+        self.assertEqual(params["active"], "true")
+        self.assertEqual(params["closed"], "false")
+        self.assertEqual(params["ended"], "false")
+        self.assertEqual(params["categories"], "sports")
+        self.assertEqual(params["offset"], 0)
+        self.assertEqual(params["limit"], EVENT_LIMIT)
+        last = event_query_params(WHEN, offset=(EVENT_MAX_PAGES - 1) * EVENT_LIMIT)
+        self.assertEqual(last["offset"], 150)
+        self.assertNotIn("eventDate", last)
+        self.assertEqual(EVENT_MAX_PAGES * EVENT_LIMIT, 200)
+        live = live_event_query_params(WHEN, offset=EVENT_LIMIT)
+        self.assertNotIn("eventDate", live)
+        self.assertEqual(live["live"], "true")
+        self.assertEqual(live["offset"], EVENT_LIMIT)
+
+        pending = parse_sports_payload(
+            {
+                "events": [
+                    {
+                        "title": "Lakers at Celtics",
+                        "live": False,
+                        "active": True,
+                        "closed": False,
+                        "eventDate": "2026-12-05",
+                        "startTime": "2026-12-05T23:00:00Z",
+                        "endDate": "2026-12-06T02:00:00Z",
+                        "markets": [
+                            {
+                                "slug": "aec-nba-open",
+                                "question": "Lakers vs Celtics",
+                                "active": True,
+                                "closed": False,
+                                "sportsMarketType": "basketball_team_full_game_winner",
+                                "bestBidQuote": {"value": "0.46", "currency": "USD"},
+                                "bestAskQuote": {"value": "0.50", "currency": "USD"},
+                                "endDate": "2026-12-20T02:00:00Z",
+                                "gameStartTime": "2026-12-05T23:00:00Z",
+                            }
+                        ],
+                    }
+                ]
+            },
+            WHEN,
+        )
+        self.assertEqual([item.market_id for item in pending], ["aec-nba-open"])
+        game_end = datetime(2026, 12, 6, 2, 0, tzinfo=timezone.utc)
+        self.assertAlmostEqual(
+            pending[0].seconds_to_resolution or 0.0,
+            (game_end - WHEN).total_seconds(),
+        )
+
+    def test_event_pages_stop_when_a_page_is_short(self) -> None:
+        from velocity.feeds.polymarket_us import EVENT_LIMIT, PolymarketUSMarketFeed
+
+        feed = PolymarketUSMarketFeed()
+        calls: List[dict] = []
+
+        async def _get(path, params=None):
+            query = dict(params or {})
+            calls.append({"path": path, **query})
+            offset = int(query.get("offset") or 0)
+            count = EVENT_LIMIT if offset == 0 else 1
+            return {"events": [{}] * count}
+
+        feed._get = _get  # type: ignore[method-assign]
+
+        async def _run():
+            found = await feed.snapshots(WHEN)
+            self.assertEqual(found, [])
+
+        asyncio.run(_run())
+        self.assertEqual(len(calls), 4)
+        for query in calls:
+            self.assertEqual(query["path"], "/v1/events")
+            self.assertNotIn("eventDate", query)
+        today = [query for query in calls if query.get("live") != "true"]
+        live = [query for query in calls if query.get("live") == "true"]
+        self.assertEqual(sorted(query["offset"] for query in today), [0, EVENT_LIMIT])
+        self.assertEqual(sorted(query["offset"] for query in live), [0, EVENT_LIMIT])
+
+    def test_game_day_event_end_is_not_long_dated(self) -> None:
+        from datetime import timedelta
+
+        from velocity.feeds.polymarket_us import apply_history, parse_sports_payload, to_candidate
+        from velocity.scanner.rank import REASON_LONG_DATED, rank_markets
+
+        now = datetime(2026, 12, 13, 18, 0, tzinfo=timezone.utc)
+        event_end = datetime(2026, 12, 14, 3, 0, tzinfo=timezone.utc)
+        market_end = datetime(2026, 12, 27, 3, 0, tzinfo=timezone.utc)
+        start = datetime(2026, 12, 14, 0, 30, tzinfo=timezone.utc)
+        pending = parse_sports_payload(
+            {
+                "events": [
+                    {
+                        "title": "Lakers at Celtics",
+                        "live": False,
+                        "active": True,
+                        "closed": False,
+                        "eventDate": "2026-12-14",
+                        "startTime": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "endDate": event_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "markets": [
+                            {
+                                "slug": "aec-nba-lal-bos",
+                                "question": "Lakers vs Celtics",
+                                "active": True,
+                                "closed": False,
+                                "sportsMarketType": "basketball_team_full_game_winner",
+                                "bestBidQuote": {"value": "0.46", "currency": "USD"},
+                                "bestAskQuote": {"value": "0.52", "currency": "USD"},
+                                "bidDepth": 3000,
+                                "askDepth": 3000,
+                                "volume24hr": 8000,
+                                "endDate": market_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                "gameStartTime": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            }
+                        ],
+                    }
+                ]
+            },
+            now,
+        )
+        self.assertEqual([item.market_id for item in pending], ["aec-nba-lal-bos"])
+        self.assertAlmostEqual(
+            pending[0].seconds_to_resolution or 0.0,
+            (event_end - now).total_seconds(),
+        )
+        self.assertLess(pending[0].seconds_to_resolution or 0.0, 24.0 * 60.0 * 60.0)
+        self.assertGreater(
+            (market_end - now).total_seconds() - (pending[0].seconds_to_resolution or 0.0),
+            10 * 24.0 * 60.0 * 60.0,
+        )
+        apply_history(
+            pending[0],
+            {
+                "history": [
+                    {"timestamp": now.timestamp() - 600, "longPrice": 0.40},
+                    {"timestamp": now.timestamp() - 60, "longPrice": 0.50},
+                ]
+            },
+            now.timestamp(),
+        )
+        candidate = to_candidate(pending[0])
+        result = rank_markets([candidate])
+        reasons = [item.reason for item in result.rejected]
+        self.assertNotIn(REASON_LONG_DATED, reasons)
+        self.assertEqual(
+            [item.candidate.market_id for item in result.selected],
+            ["aec-nba-lal-bos"],
+        )
+
+        tip = datetime(2026, 12, 13, 20, 0, tzinfo=timezone.utc)
+        missing_end = parse_sports_payload(
+            _dated_game(
+                "aec-nba-buffer",
+                event_end=None,
+                market_end=tip + timedelta(days=14),
+                start=tip,
+            ),
+            now,
+        )
+        self.assertEqual(len(missing_end), 1)
+        self.assertAlmostEqual(
+            missing_end[0].seconds_to_resolution or 0.0,
+            (tip - now).total_seconds() + 4.0 * 60.0 * 60.0,
+        )
+
+        far_event = parse_sports_payload(
+            _dated_game(
+                "aec-nba-far-event",
+                event_end=tip + timedelta(days=15),
+                market_end=tip + timedelta(days=14),
+                start=tip,
+            ),
+            now,
+        )
+        self.assertEqual(len(far_event), 1)
+        self.assertAlmostEqual(
+            far_event[0].seconds_to_resolution or 0.0,
+            (tip - now).total_seconds() + 4.0 * 60.0 * 60.0,
+        )
+
+
+def _dated_game(slug: str, event_end, market_end, start) -> dict:
+    event = {
+        "title": "Lakers at Celtics",
+        "live": False,
+        "active": True,
+        "closed": False,
+        "startTime": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "markets": [
+            {
+                "slug": slug,
+                "question": "Lakers vs Celtics",
+                "active": True,
+                "closed": False,
+                "sportsMarketType": "basketball_team_full_game_winner",
+                "bestBidQuote": {"value": "0.46", "currency": "USD"},
+                "bestAskQuote": {"value": "0.52", "currency": "USD"},
+                "bidDepth": 3000,
+                "askDepth": 3000,
+                "volume24hr": 8000,
+                "endDate": market_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "gameStartTime": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        ],
+    }
+    if event_end is not None:
+        event["endDate"] = event_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"events": [event]}
 
 
 class SecretTests(unittest.TestCase):

@@ -1166,17 +1166,22 @@ class VelocityEngine:
         state = self._state
         if spec is None or state is None:
             return None
-        if not qualified and not state.watched_market_id:
+        # A higher-ranked other book must not take the slot. Venue and
+        # game-winner filters run before the watch and the commit. When
+        # nothing on the card is tradable, the original list stays so the
+        # entry check can still say why.
+        pool = self._selection_pool(qualified)
+        if not pool and not state.watched_market_id:
             self._cycle_note = "nothing qualified"
             return None
-        if qualified:
-            top = qualified[0]
+        if pool:
+            top = pool[0]
             if top.sweet_spot >= state.watched_score:
                 state.watched_market_id = top.candidate.market_id
                 state.watched_score = top.sweet_spot
         window_end = state.budget_window_start + spec.budget_seconds
         in_tail = now.timestamp() >= window_end - spec.commit_tail_seconds
-        standout = bool(qualified) and qualified[0].sweet_spot + 1e-12 >= spec.immediate_score
+        standout = bool(pool) and pool[0].sweet_spot + 1e-12 >= spec.immediate_score
         if not in_tail and not standout:
             if state.watched_market_id:
                 self._cycle_note = "watching %.3f" % state.watched_score
@@ -1184,11 +1189,11 @@ class VelocityEngine:
                 self._cycle_note = "watching"
             return None
         if state.watched_market_id:
-            for item in qualified:
+            for item in pool:
                 if item.candidate.market_id == state.watched_market_id:
                     return item
-        if qualified:
-            return qualified[0]
+        if pool:
+            return pool[0]
         self._cycle_note = "nothing qualified"
         return None
 
@@ -1257,7 +1262,9 @@ class VelocityEngine:
             return None
         best_move = 0.0
         best: Optional[Tuple[object, RankedMarket]] = None
-        for item in ranked:
+        # Same pre-filter as the deferred picker: the biggest move on a
+        # book this profile will not trade must not steal the fade.
+        for item in self._selection_pool(ranked):
             candidate = item.candidate
             if candidate.market_id in self._open_trades:
                 continue
@@ -1343,7 +1350,8 @@ class VelocityEngine:
             return True
         return False
 
-    def _entry_block(self, candidate: MarketCandidate) -> Optional[str]:
+    def _venue_block(self, candidate: MarketCandidate) -> Optional[str]:
+        """``wrong venue`` or ``not a game winner``, before the book checks."""
         spec = self.profile
         if spec is None:
             return None
@@ -1354,6 +1362,42 @@ class VelocityEngine:
             return "wrong venue"
         if spec.game_winner_only and not is_game_winner_type(candidate.market_type):
             return "not a game winner"
+        return None
+
+    def _selection_pool(self, ranked: Sequence[RankedMarket]) -> List[RankedMarket]:
+        """Names this profile can trade, in the incoming rank order.
+
+        When every name fails the venue or game-winner gate, the original
+        list is returned so a lone reject still reports that reason.
+        """
+        spec = self.profile
+        rows = list(ranked)
+        if spec is None or (not spec.allowed_venues and not spec.game_winner_only):
+            return rows
+        eligible = [item for item in rows if self._venue_block(item.candidate) is None]
+        return eligible if eligible else rows
+
+    def _quote_candidates(self, candidates: Sequence[MarketCandidate]) -> List[MarketCandidate]:
+        """US books when any are on the card, otherwise the full list.
+
+        An earlier other-venue ``wrong venue`` must not stick as the
+        profile status once a US book has been evaluated.
+        """
+        spec = self.profile
+        rows = list(candidates)
+        if spec is None or not spec.allowed_venues:
+            return rows
+        allowed = tuple(item.strip().lower() for item in spec.allowed_venues)
+        on_venue = [item for item in rows if item.venue.strip().lower() in allowed]
+        return on_venue if on_venue else rows
+
+    def _entry_block(self, candidate: MarketCandidate) -> Optional[str]:
+        spec = self.profile
+        if spec is None:
+            return None
+        blocked = self._venue_block(candidate)
+        if blocked is not None:
+            return blocked
         if spec.category_allow and not _category_allowed(candidate, spec.category_allow):
             return "wrong sport"
         book = candidate.book
@@ -1503,7 +1547,7 @@ class VelocityEngine:
             self._cycle_note = "max open"
             return None
         chosen = None
-        for candidate in self._last_candidates:
+        for candidate in self._quote_candidates(self._last_candidates):
             if self._must_flatten(candidate):
                 continue
             reason = self._entry_block(candidate)

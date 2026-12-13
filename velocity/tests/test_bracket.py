@@ -341,6 +341,50 @@ class SpreadTests(unittest.TestCase):
             self.assertEqual(result.note, "no ladder")
             self.assertEqual(engine._broker.resting, [])
 
+    def test_us_rejection_wins_over_an_earlier_wrong_venue(self) -> None:
+        when = _when(900, 30)
+        intl = _us(
+            "intl",
+            0.48,
+            0.52,
+            venue="polymarket",
+            market_type="total",
+            title="Duke total",
+            category="ncaab",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = _engine(Path(tmp), SPREAD_MM)
+            only = _step(engine, when, [intl])
+            self.assertEqual(only.note, "wrong venue")
+            self.assertEqual(engine._broker.resting, [])
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = _engine(Path(tmp), SPREAD_MM)
+            nba = _step(
+                engine,
+                when,
+                [
+                    intl,
+                    _us("nba", 0.48, 0.52, title="Lakers vs Celtics", category="nba"),
+                ],
+            )
+            self.assertEqual(nba.note, "wrong sport")
+            self.assertEqual(engine._broker.resting, [])
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = _engine(Path(tmp), SPREAD_MM)
+            quoted = _step(
+                engine,
+                when,
+                [
+                    intl,
+                    _us("duke", 0.48, 0.51, title="Duke vs UNC", category="ncaab"),
+                ],
+            )
+            self.assertEqual(quoted.note, "resting")
+            self.assertEqual(
+                [order.market_id for order in engine._broker.resting],
+                ["duke", "duke"],
+            )
+
 
 class VenueLagTests(unittest.TestCase):
     def test_shadows_a_three_cent_lag_and_tracks_markout(self) -> None:
