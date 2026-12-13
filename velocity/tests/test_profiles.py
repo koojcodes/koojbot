@@ -325,6 +325,40 @@ class Every15Tests(unittest.TestCase):
             self.assertIsNone(thin.trade_opened)
             self.assertEqual(thin.rejections.get("illiquid"), 1)
 
+    def test_higher_ranked_other_book_does_not_steal_the_us_winner(self) -> None:
+        when = _when(900, 60)
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = _engine(Path(tmp), EVERY15)
+            intl = _us(
+                "intl-spread",
+                0.60,
+                0.62,
+                venue="polymarket",
+                market_type="basketball_point_spread",
+                title="Lakers spread",
+                bid_depth=8_000.0,
+                ask_depth=8_000.0,
+                volume=50_000.0,
+            )
+            us = _us(
+                "us-winner",
+                0.60,
+                0.62,
+                bid_depth=4_000.0,
+                ask_depth=4_000.0,
+                volume=10_000.0,
+            )
+            result = _step(engine, when, [intl, us])
+            self.assertEqual(
+                [item.candidate.market_id for item in result.ranked[:2]],
+                ["intl-spread", "us-winner"],
+            )
+            self.assertIsNone(result.trade_opened)
+            self.assertEqual(result.note, "resting")
+            self.assertEqual(len(engine._broker.resting), 1)
+            self.assertEqual(engine._broker.resting[0].market_id, "us-winner")
+            self.assertEqual(engine._broker.resting[0].side, "buy")
+
     def test_one_fill_per_window_and_a_fresh_window_can_rest_again(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             engine = _engine(Path(tmp), EVERY15)
@@ -543,6 +577,27 @@ class FadeTests(unittest.TestCase):
             self.assertEqual(result.note, "no ladder")
             self.assertEqual(engine._broker.resting, [])
             self.assertAlmostEqual(engine._broker.cash, 50.0)
+
+    def test_fade_rests_the_us_winner_when_another_book_moves_more(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = _engine(Path(tmp), FADE)
+            intl = _us(
+                "intl-total",
+                0.70,
+                0.72,
+                velocity=0.05,
+                venue="polymarket",
+                market_type="total",
+                title="Lakers total",
+                bid_depth=8_000.0,
+                ask_depth=8_000.0,
+                volume=50_000.0,
+            )
+            us = _us("us-winner", 0.55, 0.57, velocity=0.025)
+            result = _step(engine, _when(900, 20), [intl, us])
+            self.assertEqual(result.ranked[0].candidate.market_id, "intl-total")
+            self.assertEqual(result.note, "resting")
+            self.assertEqual(engine._broker.resting[0].market_id, "us-winner")
 
 
 class IsolationTests(unittest.TestCase):
