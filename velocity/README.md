@@ -147,6 +147,24 @@ python -m velocity arb-scan --once
 python -m velocity arb-scan --loop --interval 30
 ```
 
+## Shadow liquidity log
+
+`liquidity-log` is off until you start it. It reads Polymarket US public books for sports game-winners that are in play (college football and other sports) and appends one JSON line per market. It does not place orders, fund a wallet, import an order client, or change position or loss limits. `--live` is refused.
+
+Each line has the time, symbol, sport, league, game score and period when the gateway sends them, best bid, best ask, size at the touch, the book ladder (capped at 40 levels per side, with full share and dollar totals), cumulative shares traded, dollars traded, open interest, and the long and short prices. `shares_traded_delta` is the change in cumulative shares since the previous line for that market and source. The first line after a start has a null delta. Restarting continues the difference from the last line.
+
+The book is where depth and dollars come from. The best-bid/offer read has no ladder and no dollar volume; its depth fields are stored raw next to the ladder and are not used as the touch size. Price history has no size. The trades endpoints are not called.
+
+Shadow signals for the candidate underdog rule (any time left, buy at or below 40%, sell after a 5 cent rise within 5 minutes) go to a second file when a side crosses that level. They record the liquidity snapshot from that poll and `filled: false`. A game clock is not required for this rule. One shadow trade per market. No order is sent.
+
+```bash
+python -m velocity liquidity-log --shadow --once
+python -m velocity liquidity-log --shadow
+python -m velocity liquidity-log --shadow --interval 20 --state-dir ~/.velocity
+```
+
+Snapshots: `~/.velocity/liquidity/snapshots.jsonl`. Signals: `~/.velocity/liquidity/shadow.jsonl`.
+
 ## Data Feeds
 
 The system fetches live data from public APIs (no authentication required for reads):
@@ -206,6 +224,7 @@ velocity/
   feeds/sports.py         ESPN scoreboard
   signals/btc15m_lead.py  paper BTC 15m lead logger and passive limits
   arb.py                  read-only US cross-outcome scan
+  liquidity.py            shadow-only US in-play liquidity log
   persistence/store.py    JSON state persistence
   live/                    Polymarket US orders, off until `live enable`
   scripts/reprice_history.py  fees and slippage on stored trades
