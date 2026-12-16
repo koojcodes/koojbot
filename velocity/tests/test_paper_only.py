@@ -101,6 +101,13 @@ class PaperOnlyTests(unittest.TestCase):
                 f"{feed_cls.__name__} has forbidden methods: {forbidden}",
             )
 
+    def test_liquidity_logger_has_no_order_methods(self) -> None:
+        """The shadow liquidity logger must not grow an order method."""
+        from velocity.liquidity import LiquidityLogger
+
+        order_methods = {"place_order", "submit_order", "create_order", "send_order"}
+        self.assertEqual(set(dir(LiquidityLogger)) & order_methods, set())
+
 
 if __name__ == "__main__":
     unittest.main()

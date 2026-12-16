@@ -34,9 +34,17 @@ class ColdStartImportTests(unittest.TestCase):
         self.assertNotIn("ImportError", help_run.stderr)
         self.assertIn("--once", help_run.stdout)
 
+        liquidity_help = _python("-m", "velocity", "liquidity-log", "--help")
+        self.assertEqual(liquidity_help.returncode, 0, liquidity_help.stderr)
+        self.assertNotIn("ImportError", liquidity_help.stdout)
+        self.assertNotIn("ImportError", liquidity_help.stderr)
+        self.assertIn("--shadow", liquidity_help.stdout)
+        self.assertIn("--once", liquidity_help.stdout)
+
         for statement in (
             "import velocity.arb",
             "import velocity.feeds.polymarket_us",
+            "import velocity.liquidity",
         ):
             completed = _python("-c", statement)
             self.assertEqual(completed.returncode, 0, "%s\n%s" % (statement, completed.stderr))

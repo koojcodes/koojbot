@@ -821,6 +821,25 @@ def with_btc_book(market: Btc15mMarket, payload: Any) -> Btc15mMarket:
     return replace(market, book=book)
 
 
+def assert_public_read_path(path: str) -> None:
+    """Allow only the public market-data GETs this feed already uses.
+
+    Order, trade, wallet, and account paths are refused before any request.
+    """
+    if not isinstance(path, str) or not path.startswith("/v1/") or ".." in path:
+        raise ValueError("public reads stay on /v1 market data")
+    if path in ("/v1/events", "/v1/markets", "/v1/price-history"):
+        return
+    prefix = "/v1/markets/"
+    for suffix in ("/bbo", "/book"):
+        tail = suffix
+        if path.startswith(prefix) and path.endswith(tail):
+            slug = path[len(prefix) : -len(tail)]
+            if slug and "/" not in slug and _SLUG.match(slug):
+                return
+    raise ValueError("refusing a non-market-data path")
+
+
 def fetch_bbo(slug: str) -> Optional[TopOfBook]:
     """One public BBO read. No credentials. Refuses to run under pytest."""
     import sys
@@ -919,6 +938,11 @@ class PolymarketUSMarketFeed:
     async def fetch_events(self, params: Optional[Dict[str, Any]] = None) -> Any:
         """One public events page. Does not send orders."""
         return await self._get("/v1/events", params=params)
+
+    async def read_public(self, path: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        """GET one public gateway path. Does not send orders or read secrets."""
+        assert_public_read_path(path)
+        return await self._get(path, params=params)
 
     async def read_books(self, slugs: Sequence[str]) -> Dict[str, TopOfBook]:
         """Public books for the given slugs. Missing books are omitted."""

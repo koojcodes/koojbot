@@ -16,6 +16,8 @@ Usage:
     python -m velocity run --once --profile btc15m_lead
     python -m velocity arb-scan --once
     python -m velocity arb-scan --loop
+    python -m velocity liquidity-log --shadow
+    python -m velocity liquidity-log --shadow --once
 """
 
 from __future__ import annotations
@@ -447,6 +449,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Seconds between scans when --loop is set (default: 30)",
     )
 
+    liq = subparsers.add_parser(
+        "liquidity-log",
+        help="Shadow-only Polymarket US in-play liquidity log. Places no orders.",
+    )
+    liq.add_argument(
+        "--state-dir",
+        help="Root directory for the log (default: ~/.velocity)",
+    )
+    liq_mode = liq.add_mutually_exclusive_group(required=True)
+    liq_mode.add_argument(
+        "--shadow",
+        action="store_true",
+        help="Record liquidity and underdog shadow signals. Places no orders.",
+    )
+    liq_mode.add_argument(
+        "--live",
+        action="store_true",
+        help="Refused. This logger cannot place orders or change limits.",
+    )
+    liq_run = liq.add_mutually_exclusive_group()
+    liq_run.add_argument(
+        "--once",
+        action="store_true",
+        help="Poll once and exit.",
+    )
+    liq_run.add_argument(
+        "--loop",
+        action="store_true",
+        help="Keep polling until Ctrl+C. This is the default.",
+    )
+    liq.add_argument(
+        "--interval",
+        type=float,
+        default=20.0,
+        help="Seconds between polls, from 10 to 30 (default: 20).",
+    )
+
     live_shared = argparse.ArgumentParser(add_help=False)
     live_shared.add_argument(
         "--state-dir",
@@ -493,6 +532,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _show_scoreboard(args)
     if args.command == "arb-scan":
         return _run_arb(args)
+    if args.command == "liquidity-log":
+        return _run_liquidity(args)
     if args.command == "live":
         return _live_command(args)
     parser.print_help()
@@ -588,6 +629,50 @@ def _run_btc15m(args: argparse.Namespace, root: Path) -> int:
 
     try:
         asyncio.run(_loop())
+    except FeedNotWired as exc:
+        print(exc)
+        return 1
+    except KeyboardInterrupt:
+        print("\nStopping...")
+    return 0
+
+
+def _run_liquidity(args: argparse.Namespace) -> int:
+    """Append US liquidity snapshots. Refuses live mode and places no orders."""
+    if getattr(args, "live", False) or not getattr(args, "shadow", False):
+        print(
+            "liquidity logger is shadow-only. Refusing to start. "
+            "It does not place orders, fund a wallet, or change position or loss limits."
+        )
+        return 2
+    from velocity.liquidity import check_interval
+
+    try:
+        interval = check_interval(args.interval)
+    except ValueError as exc:
+        print(exc)
+        return 2
+
+    from velocity.feeds.base import FeedNotWired
+    from velocity.liquidity import run_shadow_loop, run_shadow_once
+
+    root = _state_root(args)
+    print("Shadow liquidity logger. No orders will be placed.")
+    print("Log: %s" % (root / "liquidity"))
+
+    async def _once() -> str:
+        return await run_shadow_once(root)
+
+    if getattr(args, "once", False):
+        try:
+            print(asyncio.run(_once()))
+        except FeedNotWired as exc:
+            print(exc)
+            return 1
+        return 0
+
+    try:
+        asyncio.run(run_shadow_loop(root, interval=interval))
     except FeedNotWired as exc:
         print(exc)
         return 1
